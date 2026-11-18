@@ -1,0 +1,137 @@
+@import "tailwindcss";
+@import "@fontsource-variable/archivo/wdth.css";
+
+@theme {
+  --font-sans: "Archivo Variable", system-ui, sans-serif;
+
+  /* gym at night */
+  --color-canvas: #0e1b22;
+  --color-panel: #15262f;
+  --color-raised: #1d3340;
+  --color-rule: #2a4755;
+  --color-ink: #e8f0f2;
+  --color-muted: #93abb5;
+
+  /* the two sides of the net */
+  --color-side-a: #5b95ff;
+  --color-side-b: #f2b632;
+
+  /* outcomes */
+  --color-good: #43bd90;
+  --color-bad: #ee5a5f;
+  --color-warn: #f08a4b;
+
+  /* the court */
+  --color-wood: #c9a46a;
+  --color-wood-deep: #b48c52;
+  --color-paint: #f6f1e4;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Scoreboard-style condensed numerals; body text keeps the normal width. */
+.num {
+  font-variant-numeric: tabular-nums lining-nums;
+  font-stretch: 72%;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+:focus-visible {
+  outline: 2px solid #8fb6ff;
+  outline-offset: 2px;
+}
+
+html {
+  color-scheme: dark;
+}
+
+/* Every interactive control gets the same fast, short transition. */
+button,
+select,
+input,
+[role="slider"],
+tr {
+  transition: background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out, opacity 120ms ease-out, box-shadow 120ms ease-out, filter 120ms ease-out;
+}
+button {
+  cursor: pointer;
+}
+button:disabled {
+  cursor: not-allowed;
+}
+button:active:not(:disabled) {
+  filter: brightness(0.92);
+}
+
+/* Compact status chips (Reviewed, was X) share one box so they never shift rows. */
+.chip {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+select,
+input {
+  background: var(--color-canvas);
+  border: 1px solid var(--color-rule);
+  border-radius: 4px;
+  padding: 3px 6px;
+  min-height: 28px;
+  color: var(--color-ink);
+  min-width: 0;
+}
+select:hover,
+input:hover {
+  border-color: #3d6073;
+}
+button:disabled,
+select:disabled,
+input:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--color-rule);
+  border-radius: 6px;
+}
+
+@media (max-width: 1023px) {
+  select,
+  input,
+  button {
+    min-height: 32px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

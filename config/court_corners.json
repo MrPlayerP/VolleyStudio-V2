@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "standard": "FIVB_NCAA_9x18",
+  "units": "meters",
+  "court_dimensions": {
+    "width_m": 9.0,
+    "length_m": 18.0,
+    "attack_line_distance_from_net_m": 3.0,
+    "net_center_y_m": 9.0
+  },
+  "world_keypoints_m": {
+    "far_left_baseline": [0.0, 0.0, 0.0],
+    "far_right_baseline": [9.0, 0.0, 0.0],
+    "far_left_attack": [0.0, 6.0, 0.0],
+    "far_right_attack": [9.0, 6.0, 0.0],
+    "net_left_floor": [0.0, 9.0, 0.0],
+    "net_right_floor": [9.0, 9.0, 0.0],
+    "near_left_attack": [0.0, 12.0, 0.0],
+    "near_right_attack": [9.0, 12.0, 0.0],
+    "near_left_baseline": [0.0, 18.0, 0.0],
+    "near_right_baseline": [9.0, 18.0, 0.0]
+  },
+  "pixel_keypoints": {
+    "far_left_baseline": null,
+    "far_right_baseline": null,
+    "far_left_attack": null,
+    "far_right_attack": null,
+    "net_left_floor": null,
+    "net_right_floor": null,
+    "near_left_attack": null,
+    "near_right_attack": null,
+    "near_left_baseline": null,
+    "near_right_baseline": null,
+    "net_left_antenna_top": null,
+    "net_right_antenna_top": null
+  }
+}

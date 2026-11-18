@@ -1,0 +1,122 @@
+{
+  "schema_version": "1.0",
+  "standard": "FIVB_NCAA_9x18",
+  "units": "meters",
+  "court_dimensions": {
+    "width_m": 9.0,
+    "length_m": 18.0,
+    "attack_line_distance_from_net_m": 3.0,
+    "net_center_y_m": 9.0
+  },
+  "world_keypoints_m": {
+    "far_left_baseline": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "far_right_baseline": [
+      9.0,
+      0.0,
+      0.0
+    ],
+    "far_left_attack": [
+      0.0,
+      6.0,
+      0.0
+    ],
+    "far_right_attack": [
+      9.0,
+      6.0,
+      0.0
+    ],
+    "net_left_floor": [
+      0.0,
+      9.0,
+      0.0
+    ],
+    "net_right_floor": [
+      9.0,
+      9.0,
+      0.0
+    ],
+    "near_left_attack": [
+      0.0,
+      12.0,
+      0.0
+    ],
+    "near_right_attack": [
+      9.0,
+      12.0,
+      0.0
+    ],
+    "near_left_baseline": [
+      0.0,
+      18.0,
+      0.0
+    ],
+    "near_right_baseline": [
+      9.0,
+      18.0,
+      0.0
+    ]
+  },
+  "pixel_keypoints": {
+    "far_left_baseline": [
+      1200.0,
+      405.0
+    ],
+    "far_right_baseline": [
+      677.0,
+      408.0
+    ],
+    "far_left_attack": [
+      1257.0,
+      480.0
+    ],
+    "far_right_attack": [
+      589.0,
+      484.0
+    ],
+    "net_left_floor": [
+      1298.0,
+      534.0
+    ],
+    "net_right_floor": [
+      526.0,
+      539.0
+    ],
+    "near_left_attack": [
+      1350.0,
+      607.0
+    ],
+    "near_right_attack": [
+      438.0,
+      611.0
+    ],
+    "near_left_baseline": [
+      1549.0,
+      874.0
+    ],
+    "near_right_baseline": [
+      126.0,
+      878.0
+    ],
+    "net_left_antenna_top": [
+      1304.0,
+      265.0
+    ],
+    "net_right_antenna_top": [
+      505.0,
+      267.0
+    ]
+  },
+  "view_name": "endline",
+  "source_video": "data/golden_rally.mp4",
+  "frame_idx": 0,
+  "image_size": [
+    1920,
+    1024
+  ],
+  "rule_profile": "NCAA_WOMEN",
+  "intrinsics": null
+}

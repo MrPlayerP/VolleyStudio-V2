@@ -1,0 +1,62 @@
+[project]
+name = "volleystudio-v2"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "av>=13.1.0",
+    "boxmot>=11.0.0",
+    "fastapi>=0.115.0",
+    "filterpy>=1.4.5",
+    "huggingface-hub>=0.26.0",
+    "nltk>=3.10.4",
+    "numpy>=2.0.0",
+    "onnx>=1.23.2",
+    "onnxruntime>=1.19.0",
+    "onnxscript>=0.7.2",
+    "opencv-contrib-python>=4.10.0",
+    "openvolley-pydatavolley>=1.0.0",
+    "polars>=1.12.0",
+    "pydantic>=2.9.0",
+    "pytorch-lightning>=2.6.6",
+    "rfdetr>=1.0.0",
+    "rtmlib>=0.0.13",
+    "scikit-learn>=1.5.0",
+    "scipy>=1.14.0",
+    "sentencepiece>=0.2.3",
+    "supervision>=0.25.0",
+    "timm>=1.0.0",
+    "torch>=2.5.0",
+    "torchvision>=0.20.0",
+    "transformers>=4.45.0",
+    "uvicorn[standard]>=0.32.0",
+    "websockets>=13.1",
+]
+
+[project.scripts]
+volleystudio-v2 = "volleystudio_v2:main"
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.1",
+    "pytest>=9.2.0",
+    "ruff>=0.17.5",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+filterwarnings = [
+    "ignore::FutureWarning:torch.*",
+    "ignore::FutureWarning:timm.*",
+    "ignore::FutureWarning:rfdetr.*",
+]
+
+[tool.ruff]
+line-length = 100
+
