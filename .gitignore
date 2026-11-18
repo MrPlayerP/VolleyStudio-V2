@@ -22,3 +22,10 @@ __pycache__/
 CLAUDE.md
 MODEL_CONTRACTS.md
 PHASE_4_REGRESSION_FINDINGS.md
+# Local AI agent configs & phase notes
+.claude/
+.claudeignore
+.rooignore
+CLAUDE.md
+MODEL_CONTRACTS.md
+PHASE_*.md
