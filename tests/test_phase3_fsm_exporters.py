@@ -511,3 +511,56 @@ def test_hud_video_is_playable_mp4(calib, tmp_path: Path) -> None:
     ok, img = cap.read()
     cap.release()
     assert ok and img.shape == (1024, 1920, 3)
+
+
+def test_dig_not_relabeled_freeball_across_long_gap_without_net_crossing() -> None:
+    c = [
+        contact(0, "side_a", (4.5, -1.0)),
+        contact(30, "side_b", (4.5, 14.0), tid=2),
+        contact(60, "side_b", (4.5, 10.5), tid=2),
+        contact(90, "side_b", (6.0, 9.8), z=3.0, tid=2),
+        contact(110, "side_a", (4.5, 5.0), tid=1),
+        contact(160, "side_b", (4.5, 13.0), tid=2),  # gap=50 > 38 without net crossing on seg@111
+    ]
+    s = [
+        arc(1, (4.5, -1.0, 2.5), speed=70, crosses=True, land=(4.5, 14.0)),
+        arc(31, (4.5, 14.0, 1.0), speed=30, vz=6.0),
+        arc(61, (4.5, 10.5, 2.5), speed=25, vz=5.0),
+        arc(91, (6.0, 9.8, 3.0), speed=85, vz=-1.0, crosses=True, land=(4.5, 5.0)),
+        arc(111, (4.5, 5.0, 1.0), speed=32, vz=6.5, crosses=False),
+        arc(161, (4.5, 13.0, 1.0), speed=25, vz=4.0),
+    ]
+    fsm = run(c, s)
+    assert fsm.committed[4].skill == "D"
+    assert fsm.committed[4].relabeled_from is None
+
+
+def test_stabilize_person_tracks_prevents_front_row_side_flips() -> None:
+    from backend.perception.person_tracker import stabilize_person_tracks
+
+    frames: dict[int, list[TrackedPerson]] = {}
+    for f in range(8):
+        y_b = 9.8 if f < 6 else 7.9  # front-row side_b blocker jumps at f=6,7
+        y_a = 8.1 if f < 6 else 9.6  # front-row side_a blocker dips at f=6,7
+        frames[f] = [
+            TrackedPerson(
+                track_id=10,
+                bbox_xyxy=(800.0, 350.0, 860.0, 520.0),
+                confidence=0.9,
+                court_xy_m=(4.5, y_b),
+                court_side="side_b" if y_b >= 9.0 else "side_a",
+                is_on_court=True,
+            ),
+            TrackedPerson(
+                track_id=20,
+                bbox_xyxy=(900.0, 340.0, 960.0, 500.0),
+                confidence=0.9,
+                court_xy_m=(4.5, y_a),
+                court_side="side_a" if y_a < 9.0 else "side_b",
+                is_on_court=True,
+            ),
+        ]
+    stabilized = stabilize_person_tracks(frames, multi_rally=True)
+    assert stabilized[6][0].court_side == "side_b" and stabilized[6][0].court_xy_m[1] >= 9.25  # type: ignore[index]
+    assert stabilized[6][1].court_side == "side_a" and stabilized[6][1].court_xy_m[1] <= 8.75  # type: ignore[index]
+

@@ -123,7 +123,7 @@ def refresh_cached_ball_and_persons(
 ) -> tuple[list[BallObservation2D], dict[int, list[TrackedPerson]]]:
     """Re-run fast VballNet + person-aware BallTracker fusion on cached person/RF-DETR detections."""
     persons = stabilize_person_tracks(persons)
-    bt = BallTracker(use_detector=False, suppress_static_fp=True)
+    bt = BallTracker(use_detector=False, suppress_static_fp=True, multi_rally=len(persons) >= 600)
     rf_by_frame: dict[int, list[tuple[float, float, float]]] = {}
     fused_by_frame: dict[int, tuple[float, float]] = {}
     for o in obs_old:

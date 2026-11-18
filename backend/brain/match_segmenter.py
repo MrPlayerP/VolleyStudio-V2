@@ -71,14 +71,38 @@ def segment_rallies(
         return []
     gap_limit = rally_gap_frames or cfg.rally_gap_frames
     obs_frames = sorted({o.frame_idx for o in observations})
+    aerial_frames = sorted(
+        {o.frame_idx for o in observations if o.source != "interpolated" and o.pixel_xy[1] < 315.0}
+    )
+    use_aerial = n_frames >= 600 and len(aerial_frames) >= 10
     groups: list[list[int]] = [[0]]
     for i in range(1, len(contacts)):
         lo, hi = contacts[i - 1].frame_idx, contacts[i].frame_idx
-        dead = hi - lo > gap_limit or _longest_ball_absence(obs_frames, lo, hi) >= cfg.dead_ball_frames
+        aerial_dead = use_aerial and _longest_ball_absence(aerial_frames, lo, hi) >= max(
+            cfg.dead_ball_frames * 2, 135
+        )
+        dead = (
+            hi - lo > gap_limit
+            or _longest_ball_absence(obs_frames, lo, hi) >= cfg.dead_ball_frames
+            or aerial_dead
+        )
         if dead:
             groups.append([i])
         else:
             groups[-1].append(i)
+
+    if len(groups) > 1 and n_frames >= 600:
+        kept_groups: list[list[int]] = []
+        for g in groups:
+            if len(g) == 1:
+                c0 = contacts[g[0]]
+                pos = c0.anchor_xyz_m
+                in_serve_zone = pos is None or min(pos[1], 18.0 - pos[1]) <= cfg.serve_zone_m
+                if not in_serve_zone:
+                    continue
+            kept_groups.append(g)
+        if kept_groups:
+            groups = kept_groups
 
     starts = [0]
     for prev, nxt in itertools.pairwise(groups):
@@ -128,8 +152,8 @@ def build_match(
             else [o for o in observations if w.start_frame <= o.frame_idx <= w.end_frame]
         )
         win_segments = reconstruct_anchored_rally(obs, cs, base, rules)
-        segs = [s for s in win_segments if lo <= s.start_frame <= hi]
-        all_segments.extend(win_segments)
+        segs = [s for s in win_segments if lo <= s.start_frame <= hi + 5 and s.rms_reproj_px <= 120.0]
+        all_segments.extend(segs)
 
         kit = kits.observe(side_kit_colors(persons, poses, w.start_frame, w.end_frame))
         state = match.begin_rally(kit)

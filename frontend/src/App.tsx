@@ -104,6 +104,8 @@ export default function App() {
         onAnalyze={(req) => { setPinned(null); setRallyChoice('all'); void ws.analyze(req) }}
         onOpenJob={(id) => { setPinned(null); setRallyChoice('all'); ws.follow(id) }}
         onCalibrate={(video, config, rule) => setCalibrating({ video, config, rule })}
+        onRefreshConfigs={ws.refreshConfigs}
+        onError={ws.setError}
       />
       {ws.error && (
         <div role="alert" className="flex items-start gap-3 border-b border-bad/40 bg-bad/15 px-4 py-2 text-sm">

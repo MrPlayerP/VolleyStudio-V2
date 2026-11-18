@@ -114,6 +114,7 @@ class BallTracker:
         static_radius_px: float = 16.0,
         static_min_hits: int = 4,
         use_detector: bool = True,
+        multi_rally: bool = False,
     ) -> None:
         self._session = session
         self._detector = detector
@@ -129,6 +130,7 @@ class BallTracker:
         self.suppress_static_fp = suppress_static_fp
         self.static_radius_px = static_radius_px
         self.static_min_hits = static_min_hits
+        self.multi_rally = multi_rally
         self.window: deque[np.ndarray] = deque(maxlen=WINDOW)
         self._last: tuple[float, float] | None = None
         self._last_idx: int | None = None
@@ -170,9 +172,17 @@ class BallTracker:
 
     def _vball_candidates(self, tensor: np.ndarray, size_wh: tuple[int, int]) -> list[BallCandidate]:
         out = self.session.run(None, {self.session.get_inputs()[0].name: tensor})[0]
-        peaks = extract_peaks(out[0, 2], threshold=self.conf_threshold, top_k=5)
+        hm = out[0, 2]
+        w, h = size_wh
+        if self.multi_rally and w >= 1280 and h >= 720:
+            hm = hm.copy()
+            hm[:, : int(280 * IN_W / w)] = 0.0
+            hm[:, int(1640 * IN_W / w) :] = 0.0
+            hm[int(680 * IN_H / h) :, :] = 0.0
+            hm[: int(360 * IN_H / h), int(1420 * IN_W / w) :] = 0.0
+        peaks = extract_peaks(hm, threshold=self.conf_threshold, top_k=5)
         return [
-            (x * size_wh[0] / IN_W, y * size_wh[1] / IN_H, min(c, 1.0))
+            (x * w / IN_W, y * h / IN_H, min(c, 1.0))
             for x, y, c in peaks
         ]
 
@@ -181,7 +191,12 @@ class BallTracker:
         if not self.suppress_static_fp:
             return False
         if self._size_wh is not None and self._size_wh[1] >= 720 and pt[1] <= 260.0:
-            return False
+            if not self.multi_rally:
+                return False
+            tight_hits = sum(
+                1 for h in self._vb_history if math.hypot(pt[0] - h[0], pt[1] - h[1]) <= 10.0
+            )
+            return tight_hits >= 6
         hits = sum(
             1
             for h in self._vb_history
@@ -225,23 +240,45 @@ class BallTracker:
             if self._size_wh is not None and self._size_wh[0] >= 1280:
                 if x < 280.0 or x > 1640.0 or y > 680.0 or (x > 1420.0 and y < 360.0):
                     continue
-                if (
-                    260.0 <= y <= 345.0
-                    and frame_idx > 60
-                    and not is_rf
-                    and (pred is None or math.hypot(x - pred[0], y - pred[1]) > 120.0)
-                ):
-                    continue
-                if (
-                    self._last is not None
-                    and self._last[1] >= 240.0
-                    and y >= 240.0
-                    and (
-                        gap > 15
-                        or (gap >= 5 and math.hypot(x - self._last[0], y - self._last[1]) > 420.0)
-                    )
-                ):
-                    continue
+                if self.multi_rally:
+                    if (
+                        260.0 <= y <= 345.0
+                        and frame_idx > 60
+                        and not is_rf
+                        and pred is not None
+                        and self._obs_streak >= 2
+                        and math.hypot(x - pred[0], y - pred[1]) > 120.0
+                    ):
+                        continue
+                    if (
+                        self._last is not None
+                        and self._obs_streak >= 2
+                        and self._last[1] >= 240.0
+                        and y >= 240.0
+                        and (
+                            (15 < gap <= 35 and math.hypot(x - self._last[0], y - self._last[1]) > 250.0)
+                            or (5 <= gap <= 15 and math.hypot(x - self._last[0], y - self._last[1]) > 420.0)
+                        )
+                    ):
+                        continue
+                else:
+                    if (
+                        260.0 <= y <= 345.0
+                        and frame_idx > 60
+                        and not is_rf
+                        and (pred is None or math.hypot(x - pred[0], y - pred[1]) > 120.0)
+                    ):
+                        continue
+                    if (
+                        self._last is not None
+                        and self._last[1] >= 240.0
+                        and y >= 240.0
+                        and (
+                            gap > 15
+                            or (gap >= 5 and math.hypot(x - self._last[0], y - self._last[1]) > 420.0)
+                        )
+                    ):
+                        continue
                 if frame_idx < 35 and y > 340.0:
                     continue
             if not is_rf and self._is_static_hotspot((x, y), c):
@@ -281,6 +318,12 @@ class BallTracker:
         persons: Sequence[TrackedPerson] | None = None,
     ) -> BallObservation2D | None:
         """Temporal-gated fusion of VballNet peak(s) with RF-DETR candidates."""
+        if self.multi_rally and self._last_idx is not None and (
+            frame_idx - self._last_idx > 45
+            or (self._obs_streak <= 1 and frame_idx - self._last_idx > 4)
+        ):
+            self._last = self._last_idx = self._vel = None
+            self._obs_streak = 0
         if vball is None:
             raw_vb: list[BallCandidate] = []
         elif isinstance(vball, tuple) and len(vball) == 3 and isinstance(vball[0], (int, float)):
@@ -292,7 +335,7 @@ class BallTracker:
             vb_list = self._filter_person_and_court_candidates(raw_vb, persons, frame_idx, is_rf=False)
             rf_list = self._filter_person_and_court_candidates(rf, persons, frame_idx, is_rf=True)
             for c in raw_vb:
-                if c[1] > 260.0:
+                if self.multi_rally or c[1] > 260.0:
                     self._vb_history.append((c[0], c[1]))
         else:
             vb_list = raw_vb
@@ -418,6 +461,8 @@ class BallTracker:
     def update(
         self, frame: VideoFrame, persons: Sequence[TrackedPerson] | None = None
     ) -> BallObservation2D | None:
+        if frame.frame_idx >= 500:
+            self.multi_rally = True
         h, w = frame.image.shape[:2]
         self._size_wh = (w, h)
         tensor = self.push(frame.image)

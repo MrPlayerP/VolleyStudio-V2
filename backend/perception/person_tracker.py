@@ -58,9 +58,13 @@ def localize_person(
 def stabilize_person_tracks(
     persons_by_frame: Mapping[int, Sequence[TrackedPerson]],
     image_width: int = 1920,
+    *,
+    multi_rally: bool | None = None,
 ) -> dict[int, list[TrackedPerson]]:
     """Filter extreme sideline officials and prevent airborne jumps near Y=9m from flipping court_side."""
+    is_multi = (len(persons_by_frame) >= 600) if multi_rally is None else multi_rally
     track_y_hist: dict[int, deque[float]] = {}
+    track_last_f: dict[int, int] = {}
     out: dict[int, list[TrackedPerson]] = {}
     for f in sorted(persons_by_frame.keys()):
         plist = list(persons_by_frame[f])
@@ -70,15 +74,35 @@ def stabilize_person_tracks(
                 plist[i] = p.model_copy(update={"is_on_court": False})
                 continue
             if p.court_xy_m is not None:
+                last_f = track_last_f.get(p.track_id)
+                if is_multi and last_f is not None and f - last_f > 30:
+                    track_y_hist.pop(p.track_id, None)
+                track_last_f[p.track_id] = f
                 hist_y = track_y_hist.setdefault(p.track_id, deque(maxlen=25))
-                if len(hist_y) >= 5 and abs(p.court_xy_m[1] - NET_Y_M) < 1.5:
+                cx, cy = p.court_xy_m
+                if is_multi and len(hist_y) >= 5 and abs(cy - NET_Y_M) < 2.2:
                     med_y = float(np.median(hist_y))
-                    if med_y >= 10.0 and p.court_xy_m[1] >= 7.8:
-                        new_y = max(p.court_xy_m[1], 9.3)
+                    if med_y >= 9.15 and 6.8 <= cy < 9.25:
                         plist[i] = p.model_copy(
                             update={
                                 "court_side": "side_b",
-                                "court_xy_m": (p.court_xy_m[0], new_y),
+                                "court_xy_m": (cx, max(cy, 9.25)),
+                            }
+                        )
+                    elif med_y <= 8.85 and 8.75 < cy <= 11.2:
+                        plist[i] = p.model_copy(
+                            update={
+                                "court_side": "side_a",
+                                "court_xy_m": (cx, min(cy, 8.75)),
+                            }
+                        )
+                elif not is_multi and len(hist_y) >= 5 and abs(cy - NET_Y_M) < 1.5:
+                    med_y = float(np.median(hist_y))
+                    if med_y >= 10.0 and cy >= 7.8:
+                        plist[i] = p.model_copy(
+                            update={
+                                "court_side": "side_b",
+                                "court_xy_m": (cx, max(cy, 9.3)),
                             }
                         )
                 hist_y.append(plist[i].court_xy_m[1])  # type: ignore[index]

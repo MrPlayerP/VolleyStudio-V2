@@ -262,15 +262,32 @@ class DelayedCommitFSM:
         return None
 
     def _crosses_net(self, item: _Item, nxt: _Item | None) -> bool:
-        if nxt is not None:
-            return nxt.side != item.side
         seg = item.segment
+        if nxt is not None:
+            if nxt.side == item.side:
+                return False
+            gap = nxt.contact.frame_idx - item.contact.frame_idx
+            return not (gap > 38 and seg is not None and seg.net_crossing is None)
         if seg is None:
             return False
         land = usable_landing(seg, self.cfg.sane_margin_m)
         if land is not None and court_side_of(land.y_m) != item.side:
             return True
         return seg.net_crossing is not None and seg.net_crossing.clears_net
+
+    def _set_blocked_at_net(self, item: _Item, nxt: _Item | None) -> bool:
+        """True when the opposite-side contact is a net block of a 3rd-touch attack, not a dump return.
+
+        A genuine setter dump sends the ball over the net itself; if the 2nd touch's own arc never
+        clears the net and the next opposite contact is a close-in net touch, the set stays ``E``.
+        """
+        if nxt is None or nxt.side == item.side or nxt.pos is None:
+            return False
+        gap = nxt.contact.frame_idx - item.contact.frame_idx
+        if gap > 22 or abs(nxt.pos[1] - NET_Y_M) > self.cfg.block_zone_m:
+            return False
+        seg = item.segment
+        return seg is not None and not (seg.net_crossing is not None and seg.net_crossing.clears_net)
 
     def _is_serve(self, item: _Item) -> bool:
         if item.pos is None:
@@ -321,9 +338,19 @@ class DelayedCommitFSM:
             if prev is not None and prev.skill == "B" and n == 1:
                 note = "block_coverage"
             crossed = self._crosses_net(item, nxt)
-            if skill == "E" and crossed:  # rule 1: setter dump
+            if skill == "E" and crossed and not self._set_blocked_at_net(item, nxt):  # rule 1: setter dump
                 skill, relabeled, note = "A", "E", "setter_dump"
-            if skill in ("A", "D") and crossed and self._is_freeball(item.segment):  # rule 3
+            seg_crossed = (
+                item.segment is not None
+                and item.segment.net_crossing is not None
+                and item.segment.net_crossing.clears_net
+            )
+            if (
+                skill in ("A", "D")
+                and crossed
+                and (skill == "A" or seg_crossed)
+                and self._is_freeball(item.segment)
+            ):  # rule 3
                 relabeled = relabeled or skill
                 skill = "F"
                 note = "freeball"

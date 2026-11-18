@@ -221,6 +221,47 @@ def test_configs_video_scan_non_recursive(root: Path) -> None:
     assert paths == {"data/clip.mp4", "data/boom.mp4"}  # no *_hud.mp4, nothing from data/jobs/
 
 
+def test_video_upload_streams_and_returns_metadata(client: TestClient, root: Path) -> None:
+    src = root / "data/clip.mp4"
+    raw = src.read_bytes()
+    r = client.post("/api/videos/upload", files={"file": ("new_match.mp4", raw, "video/mp4")})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["path"] == "data/new_match.mp4"
+    assert body["name"] == "new_match.mp4"
+    assert body["size_bytes"] == len(raw)
+    assert body["width"] == SIZE_WH[0] and body["height"] == SIZE_WH[1]
+    assert body["n_frames"] == 12
+    assert (root / "data/new_match.mp4").read_bytes() == raw
+    assert any(v["path"] == "data/new_match.mp4" for v in client.get("/api/configs").json()["videos"])
+
+    # Collision handling appends -1
+    r2 = client.post("/api/videos/upload", files={"file": ("new_match.mp4", raw, "video/mp4")})
+    assert r2.status_code == 200 and r2.json()["path"] == "data/new_match-1.mp4"
+    assert (root / "data/new_match-1.mp4").is_file()
+
+
+def test_video_upload_rejects_bad_extensions_and_sanitizes_traversal(
+    client: TestClient, root: Path
+) -> None:
+    bad_ext = client.post(
+        "/api/videos/upload", files={"file": ("notes.txt", b"hello", "text/plain")}
+    )
+    assert bad_ext.status_code == 400
+
+    empty = client.post("/api/videos/upload", files={"file": ("..", b"hello", "video/mp4")})
+    assert empty.status_code == 400
+
+    raw = (root / "data/clip.mp4").read_bytes()
+    trav = client.post(
+        "/api/videos/upload", files={"file": ("../../outside/evil.mp4", raw, "video/mp4")}
+    )
+    assert trav.status_code == 200
+    assert trav.json()["path"] == "data/evil.mp4"
+    assert (root / "data/evil.mp4").is_file()
+    assert not (root / "outside/evil.mp4").exists()
+
+
 # =========================================================================== range requests
 @pytest.mark.parametrize(
     ("header", "expected"),

@@ -19,6 +19,7 @@ dependencies = [
     "openvolley-pydatavolley>=1.0.0",
     "polars>=1.12.0",
     "pydantic>=2.9.0",
+    "python-multipart>=0.0.34",
     "pytorch-lightning>=2.6.6",
     "rfdetr>=1.0.0",
     "rtmlib>=0.0.13",

@@ -1,5 +1,6 @@
-import { useState } from 'react'
-import type { AnalyzeRequest, ConfigsResponse, JobStatus, JobSummary, RuleSetName } from '../api/types'
+import { useRef, useState } from 'react'
+import { uploadVideo } from '../api/client'
+import type { AnalyzeRequest, ConfigsResponse, JobStatus, JobSummary, RuleSetName, VideoInfo } from '../api/types'
 import type { Progress } from '../hooks/useWorkspace'
 import { STAGE_LABELS, defaultVideoPath } from '../lib/geometry'
 import { parseRoster } from '../lib/roster'
@@ -19,23 +20,44 @@ interface Props {
   onAnalyze: (req: AnalyzeRequest) => void
   onOpenJob: (id: string) => void
   onCalibrate: (videoPath: string, configPath: string, rule: RuleSetName) => void
+  onRefreshConfigs: () => Promise<void>
+  onError: (message: string | null) => void
 }
 
 export function SetupBar({
-  configs, jobs, status, progress, contactsFound, activeJobId, selectedConfig, onSelectedConfig, onAnalyze, onOpenJob, onCalibrate,
+  configs, jobs, status, progress, contactsFound, activeJobId, selectedConfig, onSelectedConfig, onAnalyze, onOpenJob, onCalibrate, onRefreshConfigs, onError,
 }: Props) {
   // Choices are derived from props unless the user picked something (no setState-in-effect).
   const [videoChoice, setVideoChoice] = useState<string | null>(null)
   const [ruleChoice, setRuleChoice] = useState<{ config: string; rule: RuleSetName } | null>(null)
   const [setup, setSetup] = useState<MatchSetupValues>(DEFAULT_SETUP)
   const [reuse, setReuse] = useState(true)
+  const [dragging, setDragging] = useState(false)
+  const [uploadPct, setUploadPct] = useState<number | null>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
+  const handleUpload = async (file: File | undefined) => {
+    if (!file || uploadPct !== null) return
+    onError(null)
+    setUploadPct(0)
+    try {
+      const info: VideoInfo = await uploadVideo(file, (p) => setUploadPct(p))
+      await onRefreshConfigs()
+      setVideoChoice(info.path)
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setUploadPct(null)
+      if (fileInputRef.current) fileInputRef.current.value = ''
+    }
+  }
 
   const video = videoChoice ?? defaultVideoPath(configs)
   const profileRule = configs?.court_configs.find((c) => c.path === selectedConfig)?.rule_profile
   const rule: RuleSetName = ruleChoice?.config === selectedConfig ? ruleChoice.rule : (profileRule ?? 'NCAA_WOMEN')
 
   const busy = status === 'queued' || status === 'running'
-  const ready = !!video && !!selectedConfig && setupValid(setup) && !busy
+  const ready = !!video && !!selectedConfig && setupValid(setup) && !busy && uploadPct === null
   const analyze = () => {
     const jerseyNum = Number(setup.jersey)
     onAnalyze({
@@ -64,10 +86,39 @@ export function SetupBar({
           <div className="text-[26px] leading-none font-extrabold" style={{ fontStretch: '70%' }}>VolleyStudio</div>
         </div>
         <Field label="Video">
-          <select value={video} onChange={(e) => setVideoChoice(e.target.value)} className="w-48">
-            {configs?.videos.map((v) => <option key={v.path} value={v.path}>{v.name}</option>)}
-            {configs?.videos.length === 0 && <option value="">No videos in data/</option>}
-          </select>
+          <div className="flex items-center gap-1.5">
+            <select value={video} onChange={(e) => setVideoChoice(e.target.value)} className="w-44">
+              {configs?.videos.map((v) => <option key={v.path} value={v.path}>{v.name}</option>)}
+              {configs?.videos.length === 0 && <option value="">No videos in data/</option>}
+            </select>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".mp4,.mov,.avi,video/*"
+              className="hidden"
+              onChange={(e) => void handleUpload(e.target.files?.[0])}
+            />
+            <button
+              type="button"
+              disabled={uploadPct !== null}
+              title="Drop a .mp4, .mov, or .avi clip here or click to browse"
+              onClick={() => fileInputRef.current?.click()}
+              onDragOver={(e) => { e.preventDefault(); setDragging(true) }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault()
+                setDragging(false)
+                void handleUpload(e.dataTransfer.files?.[0])
+              }}
+              className={`rounded border border-dashed px-2.5 py-1 text-xs transition-colors ${
+                dragging
+                  ? 'border-side-a bg-side-a/15 text-ink'
+                  : 'border-rule text-muted hover:border-ink/40 hover:bg-raised hover:text-ink'
+              }`}
+            >
+              {uploadPct !== null ? `Uploading ${uploadPct}%` : dragging ? 'Drop video' : 'Drop / Upload'}
+            </button>
+          </div>
         </Field>
         <Field label="Court profile">
           <div className="flex gap-1">

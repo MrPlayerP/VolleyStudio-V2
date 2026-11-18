@@ -12,6 +12,7 @@ import type {
   KeypointMap,
   PlayerFrame,
   RuleSetName,
+  VideoInfo,
 } from './types'
 
 export class ApiError extends Error {
@@ -75,6 +76,42 @@ export const api = {
   }) => request<CalibrationSaveResponse>('/api/calibrate/save', json('POST', body)),
   videoUrl: (jobId: string, kind: 'source' | 'hud') => `/api/jobs/${jobId}/video?kind=${kind}`,
   dvwUrl: (jobId: string) => `/api/jobs/${jobId}/export/dvw`,
+  uploadVideo,
+}
+
+export function uploadVideo(file: File, onProgress?: (pct: number) => void): Promise<VideoInfo> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', '/api/videos/upload')
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && e.total > 0) {
+        onProgress?.(Math.min(100, Math.round((e.loaded / e.total) * 100)))
+      }
+    }
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as VideoInfo)
+        } catch {
+          reject(new ApiError(xhr.status, 'Invalid server response'))
+        }
+        return
+      }
+      let detail = xhr.statusText || 'Upload failed'
+      try {
+        const body = JSON.parse(xhr.responseText)
+        if (typeof body.detail === 'string') detail = body.detail
+      } catch {
+        /* non-JSON error body */
+      }
+      reject(new ApiError(xhr.status, detail))
+    }
+    xhr.onerror = () => reject(new ApiError(0, 'Network error while uploading video'))
+    xhr.onabort = () => reject(new ApiError(0, 'Upload aborted'))
+    const form = new FormData()
+    form.append('file', file)
+    xhr.send(form)
+  })
 }
 
 /** Stream a job's progress/events; returns a function that closes the socket. */

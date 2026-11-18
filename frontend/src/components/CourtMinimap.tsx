@@ -74,7 +74,9 @@ export function CourtMinimap({ fps, teams, players, segments, focusSeg, events, 
         {segments.map((seg) => {
           const focus = seg === focusSeg
           if (focus) return null
-          return <polyline key={seg.start_frame} points={line(segmentPath(seg, fps).map(([x, y]) => [clampX(x), clampY(y)]))} fill="none" stroke="#fff" strokeOpacity="0.28" strokeWidth="1.5" strokeDasharray="3 3" />
+          const pts = segmentPath(seg, fps)
+          if (pts.length < 2) return null
+          return <polyline key={seg.start_frame} points={line(pts.map(([x, y]) => [clampX(x), clampY(y)]))} fill="none" stroke="#fff" strokeOpacity={focusSeg ? '0.16' : '0.28'} strokeWidth="1.5" strokeDasharray="3 3" />
         })}
         {focusSeg && <FocusArc seg={focusSeg} fps={fps} px={px} py={py} clampX={clampX} clampY={clampY} />}
 
@@ -85,7 +87,7 @@ export function CourtMinimap({ fps, teams, players, segments, focusSeg, events, 
           const cx = px(clampX(ev.start_xyz_m[0]))
           const cy = py(clampY(ev.start_xyz_m[1]))
           return (
-            <g key={ev.event_id} className="cursor-pointer" onClick={() => onSelect(ev.event_id, ev.timestamp_s)}>
+            <g key={ev.event_id} className="cursor-pointer" opacity={focusedId && !focused ? 0.65 : 1} onClick={() => onSelect(ev.event_id, ev.timestamp_s)}>
               <title>{`${ev.event_id} ${SKILL_NAMES[ev.skill]}${ev.evaluation}`}</title>
               <circle cx={cx} cy={cy} r={focused ? 11 : 8} fill="#0e1b22" fillOpacity="0.88" stroke={sideColor(ev.court_side)} strokeWidth={focused ? 3 : 2} />
               <text x={cx} y={cy} textAnchor="middle" dominantBaseline="central" fontSize="11" fontWeight="700" fill="#fff">{ev.skill}</text>

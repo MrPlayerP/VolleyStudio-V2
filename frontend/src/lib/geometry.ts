@@ -32,17 +32,22 @@ export function fmtTime(s: number): string {
 
 /** Sampled 3D path of a segment: observed states when present, otherwise the fitted parabola. */
 export function segmentPath(seg: BallisticSegment3D, fps: number, step = 1): XYZ[] {
+  const inBounds = (p: XYZ) =>
+    p[0] >= -2.5 && p[0] <= COURT_W + 2.5 && p[1] >= -2.5 && p[1] <= COURT_L + 2.5
+  const tEnd = seg.landing ? seg.landing.timestamp_s : Infinity
   const fromStates = seg.states
+    .filter((s) => s.timestamp_s <= tEnd + 0.05)
     .map((s) => s.ball.world_xyz_m)
-    .filter((p): p is XYZ => p !== null)
+    .filter((p): p is XYZ => p !== null && inBounds(p))
   if (fromStates.length >= 2) return fromStates.filter((_, i) => i % step === 0)
-  const dur = Math.max((seg.end_frame - seg.start_frame) / fps, 0.2)
+  const dur = Math.min(Math.max((seg.end_frame - seg.start_frame) / fps, 0.2), 2.0)
   const n = 24
   const pts: XYZ[] = []
   for (let i = 0; i <= n; i++) {
     const t = (dur * i) / n
     const z = seg.p0_m[2] + seg.v0_mps[2] * t - 0.5 * seg.gravity_mps2 * t * t
-    pts.push([seg.p0_m[0] + seg.v0_mps[0] * t, seg.p0_m[1] + seg.v0_mps[1] * t, Math.max(z, 0)])
+    const pt: XYZ = [seg.p0_m[0] + seg.v0_mps[0] * t, seg.p0_m[1] + seg.v0_mps[1] * t, Math.max(z, 0)]
+    if (inBounds(pt)) pts.push(pt)
   }
   return pts
 }
