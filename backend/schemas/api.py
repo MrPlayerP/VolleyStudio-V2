@@ -23,6 +23,9 @@ from backend.schemas.telemetry import (
 
 Side = Literal["side_a", "side_b"]
 Evaluation = Literal["#", "+", "!", "-", "/", "="]
+BallModelName = Literal["fast", "v4c"]
+PersonModelName = Literal["small", "large"]
+ContactEngineName = Literal["legacy", "unified"]
 
 
 class StrictModel(BaseModel):
@@ -144,6 +147,9 @@ class AnalyzeRequest(StrictModel):
     rally_gap_frames: int | None = Field(
         default=None, ge=30, le=9000, description="Override the dead-ball gap that splits rallies."
     )
+    ball_model: BallModelName = "fast"
+    person_model: PersonModelName = "small"
+    contact_engine: ContactEngineName = "legacy"
 
 
 class JobStatus(str, Enum):

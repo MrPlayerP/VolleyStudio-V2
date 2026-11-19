@@ -114,6 +114,7 @@ class _Prev:
     skill: SkillCode
     side: Side
     frame: int
+    pos: XYZ | None = None
 
 
 @dataclass(frozen=True)
@@ -227,14 +228,13 @@ class DelayedCommitFSM:
 
     # ------------------------------------------------------------------ commit logic
     def _horizon(self, items: list[_Item], i: int) -> int:
-        window = (
-            max(self.lookahead, self.cfg.max_touch_gap_frames)
-            if (self._committed or i > 0) and items[i].segment is not None
-            else self.lookahead
-        )
+        has_segments = any(it.segment is not None for it in items)
+        max_w = max(self.lookahead, self.cfg.max_touch_gap_frames)
+        window = max_w if (self._committed or i > 0) and has_segments else self.lookahead
         h = items[i].contact.frame_idx + window
         if i + 1 < len(items) and items[i + 1].contact.frame_idx <= h:
-            h = max(h, items[i + 1].contact.frame_idx + window)
+            nxt_w = max_w if has_segments else self.lookahead
+            h = max(h, items[i + 1].contact.frame_idx + nxt_w)
         return h
 
     def _commit(self, ready: object) -> list[SkillEvent]:
@@ -289,11 +289,16 @@ class DelayedCommitFSM:
         seg = item.segment
         return seg is not None and not (seg.net_crossing is not None and seg.net_crossing.clears_net)
 
-    def _is_serve(self, item: _Item) -> bool:
+    def _is_serve(self, item: _Item, nxt: _Item | None = None) -> bool:
         if item.pos is None:
             return True
         y = item.pos[1]
-        return min(y, 2 * NET_Y_M - y) <= self.cfg.serve_zone_m
+        dist_endline = min(y, 2 * NET_Y_M - y)
+        if dist_endline <= self.cfg.serve_zone_m:
+            return True
+        # A jumping server's ground-projected feet shift forward into backcourt; accept backcourt
+        # opening contacts when the very next contact is on the opposing side of the net.
+        return dist_endline <= 5.2 and nxt is not None and nxt.side != item.side
 
     def _is_block(self, item: _Item, prev: _Prev | None) -> bool:
         if prev is None or prev.skill != "A" or prev.side == item.side or item.pos is None:
@@ -315,17 +320,39 @@ class DelayedCommitFSM:
         note: str | None = None
         relabeled: SkillCode | None = None
 
-        if prev is None and self._is_serve(item):
+        if prev is None and self._is_serve(item, nxt):
             skill = "S"
             state = state.with_touches(side, 0).with_touches(other, 0)
         elif prev is not None and prev.skill == "S" and side != prev.side:
-            skill = "R"
-            state = state.with_touches(side, 1).with_touches(other, 0)
+            gap = item.contact.frame_idx - prev.frame
+            setter_zone_late = (
+                gap >= 55
+                and item.pos is not None
+                and abs(item.pos[1] - NET_Y_M) <= 2.2
+                and item.pos[2] >= 1.8
+            )
+            if setter_zone_late:
+                skill = "E"
+                note = "missed_reception"
+                state = state.with_touches(side, 2).with_touches(other, 0)
+            else:
+                skill = "R"
+                state = state.with_touches(side, 1).with_touches(other, 0)
         elif self._is_block(item, prev):
             skill = "B"
             state = state.with_touches("side_a", 0).with_touches("side_b", 0)  # block coverage
         else:
-            if prev is not None and prev.side == side:
+            inferred_block_cover = (
+                prev is not None
+                and prev.side == side
+                and prev.skill == "A"
+                and state.touches(side) >= self.rules.max_touches_per_side
+                and item.contact.frame_idx - prev.frame >= 22
+                and (prev.pos is None or abs(prev.pos[1] - NET_Y_M) <= 2.5)
+            )
+            if inferred_block_cover:
+                state = state.with_touches(side, 1).with_touches(other, 0)
+            elif prev is not None and prev.side == side:
                 state = state.with_touches(side, state.touches(side) + 1)
             else:
                 state = state.with_touches(side, 1).with_touches(other, 0)
@@ -335,7 +362,7 @@ class DelayedCommitFSM:
                 note = "no_serve_observed"
             if n > self.rules.max_touches_per_side:
                 note = f"touch_{n}_exceeds_max"
-            if prev is not None and prev.skill == "B" and n == 1:
+            if inferred_block_cover or (prev is not None and prev.skill == "B" and n == 1):
                 note = "block_coverage"
             crossed = self._crosses_net(item, nxt)
             if skill == "E" and crossed and not self._set_blocked_at_net(item, nxt):  # rule 1: setter dump
@@ -354,7 +381,7 @@ class DelayedCommitFSM:
                 relabeled = relabeled or skill
                 skill = "F"
                 note = "freeball"
-        state = replace(state, prev=_Prev(skill, side, item.contact.frame_idx))
+        state = replace(state, prev=_Prev(skill, side, item.contact.frame_idx, item.pos))
         return _Draft(item, skill, relabeled, note, state_after=state)
 
     def _outcome(self, d: _Draft, nxt: _Item | None) -> Literal["win", "loss"] | None:

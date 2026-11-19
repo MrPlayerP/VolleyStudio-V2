@@ -12,6 +12,8 @@ from __future__ import annotations
 import itertools
 from collections.abc import Callable, Mapping, Sequence
 
+import numpy as np
+
 from backend.brain.contact_detector import reconstruct_anchored_rally
 from backend.brain.delayed_commit_fsm import DelayedCommitFSM, FSMConfig, match_segments
 from backend.brain.match_state import (
@@ -20,6 +22,7 @@ from backend.brain.match_state import (
     side_kit_colors,
     side_roles_for,
 )
+from backend.brain.physics_3d import fit_ballistic_segment
 from backend.schemas.rules_config import RuleProfile, SwitchMode
 from backend.schemas.telemetry import (
     BallisticSegment3D,
@@ -58,6 +61,38 @@ def _longest_ball_absence(
     return max((b - a - 1 for a, b in itertools.pairwise(marks)), default=0)
 
 
+def _is_valid_single_contact_serve(
+    c0: ContactEvent,
+    observations: Sequence[BallObservation2D],
+    next_frame: int,
+    calib: CameraCalibration,
+    rules: RuleProfile,
+) -> bool:
+    """Physical evidence for a 1-contact rally (service ace/error) vs dead-time ball handling."""
+    if c0.anchor_xyz_m is None:
+        return False
+    out = sorted(
+        (
+            o
+            for o in observations
+            if o.source != "interpolated"
+            and c0.frame_idx <= o.frame_idx <= min(next_frame, c0.frame_idx + 45)
+        ),
+        key=lambda o: o.frame_idx,
+    )
+    if len(out) < 10:
+        return False
+    try:
+        seg = fit_ballistic_segment(out, calib, rules, anchor_xyz_m=c0.anchor_xyz_m)
+    except (ValueError, np.linalg.LinAlgError):
+        return False
+    return (
+        seg.net_crossing is not None
+        and seg.rms_reproj_px <= 25.0
+        and float(np.linalg.norm(seg.v0_mps)) >= 7.0
+    )
+
+
 def segment_rallies(
     contacts: Sequence[ContactEvent],
     observations: Sequence[BallObservation2D],
@@ -65,6 +100,8 @@ def segment_rallies(
     n_frames: int,
     *,
     rally_gap_frames: int | None = None,
+    calib: CameraCalibration | None = None,
+    rules: RuleProfile | None = None,
 ) -> list[RallyWindow]:
     """Split ``contacts`` (frame order) into rally windows covering ``[0, n_frames)``."""
     if not contacts:
@@ -91,15 +128,20 @@ def segment_rallies(
         else:
             groups[-1].append(i)
 
-    if len(groups) > 1 and n_frames >= 600:
+    if len(groups) > 1:
         kept_groups: list[list[int]] = []
-        for g in groups:
+        for gi, g in enumerate(groups):
             if len(g) == 1:
                 c0 = contacts[g[0]]
-                pos = c0.anchor_xyz_m
-                in_serve_zone = pos is None or min(pos[1], 18.0 - pos[1]) <= cfg.serve_zone_m
-                if not in_serve_zone:
-                    continue
+                if calib is not None and rules is not None:
+                    nxt = contacts[groups[gi + 1][0]].frame_idx if gi + 1 < len(groups) else n_frames
+                    if not _is_valid_single_contact_serve(c0, observations, nxt, calib, rules):
+                        continue
+                elif n_frames >= 600:
+                    pos = c0.anchor_xyz_m
+                    in_serve_zone = pos is None or min(pos[1], 18.0 - pos[1]) <= cfg.serve_zone_m
+                    if not in_serve_zone:
+                        continue
             kept_groups.append(g)
         if kept_groups:
             groups = kept_groups

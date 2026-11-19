@@ -64,10 +64,15 @@ def main() -> int:
     )
     ap.add_argument("--starting-set-number", type=int, default=1)
     ap.add_argument("--rally-gap-frames", type=int, default=None)
+    ap.add_argument("--ball-model", choices=["fast", "v4c"], default="fast")
+    ap.add_argument("--person-model", choices=["small", "large"], default="small")
+    ap.add_argument("--contact-engine", choices=["legacy", "unified"], default="legacy")
     args = ap.parse_args()
 
     rules = get_rule_profile(RuleSetName(args.rules))
-    cache = args.cache or default_cache_path(args.video, args.court_config, rules.name.value)
+    cache = args.cache or default_cache_path(
+        args.video, args.court_config, rules.name.value, person_model=args.person_model
+    )
 
     def progress(stage: str, i: int, total: int | None) -> None:
         if stage == "perception" and i % 50 == 0:
@@ -90,6 +95,9 @@ def main() -> int:
         hud_path=args.video.with_name(args.video.stem + "_hud.mp4"),
         cache=cache,
         rally_gap_frames=args.rally_gap_frames,
+        ball_model=args.ball_model,
+        person_model=args.person_model,
+        contact_engine=args.contact_engine,
         callbacks=PipelineCallbacks(on_progress=progress, log=print),
     )
 

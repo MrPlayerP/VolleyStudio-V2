@@ -12,6 +12,7 @@ import pickle
 import time
 from pathlib import Path
 
+from backend.brain.ballistic_tracker import BallTrackResult, build_ball_track
 from backend.brain.contact_detector import ContactDetector
 from backend.brain.delayed_commit_fsm import FSMConfig
 from backend.brain.match_segmenter import (
@@ -21,13 +22,23 @@ from backend.brain.match_segmenter import (
     with_server_jersey,
 )
 from backend.brain.rotation_lattice import RotationTracker
+from backend.brain.trajectory_contacts import TrajectoryContactDetector
 from backend.exporters.dvw_writer import validate_dvw, write_dvw
 from backend.exporters.hud_renderer import HudRenderer, render_hud_video
 from backend.ingest.stream_reader import StreamReader, read_first_frame
-from backend.perception.ball_tracker import BallTracker
-from backend.perception.court_calibrator import CourtTracker, calibrate, load_court_profile
+from backend.perception.ball_tracker import BALL_MODELS, BallTracker, detect_ball_candidates
+from backend.perception.court_calibrator import (
+    CourtROI,
+    CourtTracker,
+    calibrate,
+    load_court_profile,
+)
 from backend.perception.identity_ocr import IdentityExtractor
-from backend.perception.person_tracker import PersonTracker, stabilize_person_tracks
+from backend.perception.person_tracker import (
+    PersonTracker,
+    stabilize_person_tracks,
+    stitch_and_smooth_person_tracks,
+)
 from backend.perception.pose_extractor import PoseExtractor
 from backend.pipeline.types import (
     EventFn,
@@ -37,7 +48,7 @@ from backend.pipeline.types import (
     ProgressFn,
     RunContext,
 )
-from backend.schemas.api import MatchMetadata
+from backend.schemas.api import BallModelName, ContactEngineName, MatchMetadata, PersonModelName
 from backend.schemas.rules_config import RuleProfile, SwitchMode, get_rule_profile
 from backend.schemas.telemetry import (
     BallisticSegment3D,
@@ -69,20 +80,29 @@ def default_cache_path(
     court_config: Path,
     rule_profile: str,
     cache_dir: Path | None = None,
+    *,
+    person_model: PersonModelName = "small",
 ) -> Path:
     """Deterministic perception cache path under ``data/cache/`` shared by CLI and API."""
     base_dir = cache_dir if cache_dir is not None else video.resolve().parent / "cache"
     key = hashlib.sha1(court_config.read_bytes()).hexdigest()[:8]
-    return base_dir / f"{video.stem}__{court_config.stem}-{key}__{rule_profile}.pkl"
+    suffix = "" if person_model == "small" else f"__{person_model}"
+    return base_dir / f"{video.stem}__{court_config.stem}-{key}__{rule_profile}{suffix}.pkl"
 
 
 # --------------------------------------------------------------------------- perception
 def perceive(
-    video: Path, base: CameraCalibration, on_progress: ProgressFn | None = None
+    video: Path,
+    base: CameraCalibration,
+    on_progress: ProgressFn | None = None,
+    *,
+    person_model: PersonModelName = "small",
 ) -> PerceptionBundle:
     first = read_first_frame(video).image
     court = CourtTracker(base, first)
-    ball, persons_t, pose_x = BallTracker(), PersonTracker(), PoseExtractor()
+    ball = BallTracker()
+    persons_t = PersonTracker(variant=person_model)
+    pose_x = PoseExtractor()
     ident = IdentityExtractor(ocr_every=15)
     obs: list[BallObservation2D] = []
     persons: dict[int, list[TrackedPerson]] = {}
@@ -161,6 +181,51 @@ def refresh_cached_ball_and_persons(
     return clean_obs, persons
 
 
+def _apply_track_stitch_and_smooth(
+    persons: dict[int, list[TrackedPerson]],
+    poses: dict[int, list[PlayerPose]],
+    jerseys: dict[int, int],
+    fps: float,
+) -> tuple[dict[int, list[TrackedPerson]], dict[int, list[PlayerPose]], dict[int, int]]:
+    is_multi = len(persons) >= 600
+    persons_out, id_remap = stitch_and_smooth_person_tracks(
+        persons, fps=fps, stitch=is_multi, bridge_gap_frames=5 if is_multi else 0
+    )
+    if not id_remap:
+        return persons_out, poses, jerseys
+    poses_out: dict[int, list[PlayerPose]] = {}
+    for f, plist in poses.items():
+        poses_out[f] = [
+            po.model_copy(update={"track_id": id_remap[po.track_id]})
+            if po.track_id in id_remap
+            else po
+            for po in plist
+        ]
+    jerseys_out = dict(jerseys)
+    for old_tid, new_tid in id_remap.items():
+        if old_tid in jerseys_out and new_tid not in jerseys_out:
+            jerseys_out[new_tid] = jerseys_out[old_tid]
+    return persons_out, poses_out, jerseys_out
+
+
+def refine_ball_v4c(
+    video: Path,
+    persons: dict[int, list[TrackedPerson]],
+    base: CameraCalibration,
+    rules: RuleProfile,
+    fps: float,
+) -> BallTrackResult:
+    """Run VballNetV4c stride-9 grayscale batch detection and build Kalman tracklet chains."""
+    with StreamReader(video) as reader:
+        w, h = reader.info.width, reader.info.height
+        cands = detect_ball_candidates(
+            ((fr.frame_idx, fr.image) for fr in reader), BALL_MODELS["v4c"], top_k=5
+        )
+    roi = CourtROI(base, rules)
+    scale = roi.px_per_m((w / 2.0, h / 2.0))
+    return build_ball_track(cands, persons, lambda _f: scale, fps, frame_size_wh=(w, h))
+
+
 def load_or_perceive(
     video: Path,
     base: CameraCalibration,
@@ -168,6 +233,7 @@ def load_or_perceive(
     callbacks: PipelineCallbacks,
     *,
     read_cache: bool = True,
+    person_model: PersonModelName = "small",
 ) -> PerceptionBundle:
     """Cached perception is refreshed through the ball/person refinement pass (as in Phase 3)."""
     if read_cache and cache is not None and cache.exists():
@@ -178,10 +244,13 @@ def load_or_perceive(
         cache.write_bytes(pickle.dumps((obs, persons, poses, calibs, jerseys, fps)))
         callbacks.log(f"loaded & refreshed perception cache {cache}")
     else:
-        obs, persons, poses, calibs, jerseys, fps = perceive(video, base, callbacks.on_progress)
+        obs, persons, poses, calibs, jerseys, fps = perceive(
+            video, base, callbacks.on_progress, person_model=person_model
+        )
         if cache is not None:
             cache.parent.mkdir(parents=True, exist_ok=True)
             cache.write_bytes(pickle.dumps((obs, persons, poses, calibs, jerseys, fps)))
+    persons, poses, jerseys = _apply_track_stitch_and_smooth(persons, poses, jerseys, fps)
     return obs, persons, poses, calibs, jerseys, fps
 
 
@@ -199,6 +268,10 @@ def run_brain(
     switch_sides_mode: SwitchMode = "auto",
     starting_set_number: int = 1,
     rally_gap_frames: int | None = None,
+    contact_engine: ContactEngineName = "legacy",
+    chain_observations: dict[int, list[BallObservation2D]] | None = None,
+    calibs: dict[int, CameraCalibration] | None = None,
+    fps: float = 30.0,
     on_event: EventFn | None = None,
     log: LogFn | None = None,
 ) -> tuple[list[RallyTelemetry], list[BallisticSegment3D], list[ContactEvent]]:
@@ -208,10 +281,24 @@ def run_brain(
     ``DelayedCommitFSM.process_rally``) so each commit can be reported live. Rotation, score,
     set number and home/away sides carry across rallies (see ``backend.brain.match_state``).
     """
-    contacts = ContactDetector().detect(obs, persons, poses)
+    if contact_engine == "unified":
+        chains = chain_observations if chain_observations is not None else {1: obs}
+        w, h = base.image_size
+        scale = CourtROI(base, rules).px_per_m((w / 2.0, h / 2.0))
+        contacts = TrajectoryContactDetector().detect(
+            chains, persons, poses, lambda _f: scale, fps, calibs=calibs, rules=rules
+        )
+    else:
+        contacts = ContactDetector().detect(obs, persons, poses)
     n_frames = (max(persons) + 1) if persons else 0
     windows = segment_rallies(
-        contacts, obs, FSMConfig(), n_frames, rally_gap_frames=rally_gap_frames
+        contacts,
+        obs,
+        FSMConfig(),
+        n_frames,
+        rally_gap_frames=rally_gap_frames,
+        calib=base,
+        rules=rules,
     )
     rallies, segments = build_match(
         contacts, obs, persons, poses, jerseys, base, rules, windows, video_name,
@@ -237,6 +324,7 @@ def player_frames_from(persons: dict[int, list[TrackedPerson]], fps: float) -> l
                 court_side=p.court_side,
                 jersey_number=p.jersey_number,
                 is_on_court=p.is_on_court,
+                role=getattr(p, "role", "unknown"),
             )
             for p in persons[idx]
             if p.court_xy_m is not None and p.court_side is not None
@@ -257,6 +345,9 @@ def run_pipeline(
     cache: Path | None = None,
     read_cache: bool = True,
     rally_gap_frames: int | None = None,
+    ball_model: BallModelName = "fast",
+    person_model: PersonModelName = "small",
+    contact_engine: ContactEngineName = "legacy",
     callbacks: PipelineCallbacks | None = None,
 ) -> PipelineResult:
     cb = callbacks or PipelineCallbacks()
@@ -265,10 +356,17 @@ def run_pipeline(
     base = calibrate(load_court_profile(court_config), rules, image_size=(w, h))
 
     t0 = time.time()
-    obs, persons, poses, calibs, jerseys, fps = load_or_perceive(video, base, cache, cb, read_cache=read_cache)
+    obs, persons, poses, calibs, jerseys, fps = load_or_perceive(
+        video, base, cache, cb, read_cache=read_cache, person_model=person_model
+    )
+    chain_obs: dict[int, list[BallObservation2D]] | None = None
+    if ball_model == "v4c":
+        v4c_track = refine_ball_v4c(video, persons, base, rules, fps)
+        obs = v4c_track.observations
+        chain_obs = v4c_track.chain_observations
     cb.log(
-        f"perception: {len(obs)} ball obs, {len(persons)} frames, jerseys={jerseys} "
-        f"({time.time() - t0:.0f}s)"
+        f"perception: {len(obs)} ball obs ({ball_model}), {len(persons)} frames, "
+        f"jerseys={jerseys} ({time.time() - t0:.0f}s)"
     )
 
     cb.on_progress("brain", 0, None)
@@ -278,6 +376,10 @@ def run_pipeline(
         switch_sides_mode=metadata.switch_sides_mode,
         starting_set_number=metadata.starting_set_number,
         rally_gap_frames=rally_gap_frames,
+        contact_engine=contact_engine,
+        chain_observations=chain_obs,
+        calibs=calibs,
+        fps=fps,
         on_event=cb.on_event, log=cb.log,
     )
 
@@ -314,7 +416,14 @@ def run_pipeline(
             hud_progress(i)
             return calibs[i]
 
-        render_hud_video(reader, hud_path, HudRenderer(merged, rules, obs, rallies=rallies), calib_of, persons, fps)
+        render_hud_video(
+            reader,
+            hud_path,
+            HudRenderer(merged, rules, obs, rallies=rallies, calibs=calibs),
+            calib_of,
+            persons,
+            fps,
+        )
     cb.log(f"HUD video: {hud_path}")
 
     return PipelineResult(
@@ -336,7 +445,13 @@ def run_pipeline(
 def run_job(ctx: RunContext, callbacks: PipelineCallbacks) -> PipelineResult:
     """API entry point: resolve rules + cache key from the request and run the pipeline."""
     req = ctx.request
-    cache = default_cache_path(ctx.video, ctx.court_config, req.rule_profile.value, ctx.cache_dir)
+    cache = default_cache_path(
+        ctx.video,
+        ctx.court_config,
+        req.rule_profile.value,
+        ctx.cache_dir,
+        person_model=req.person_model,
+    )
     ctx.job_dir.mkdir(parents=True, exist_ok=True)
     return run_pipeline(
         video=ctx.video,
@@ -348,5 +463,8 @@ def run_job(ctx: RunContext, callbacks: PipelineCallbacks) -> PipelineResult:
         cache=cache,
         read_cache=req.reuse_perception_cache,
         rally_gap_frames=req.rally_gap_frames,
+        ball_model=req.ball_model,
+        person_model=req.person_model,
+        contact_engine=req.contact_engine,
         callbacks=callbacks,
     )

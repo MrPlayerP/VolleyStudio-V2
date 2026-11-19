@@ -29,6 +29,7 @@ import numpy as np
 from backend.perception.court_calibrator import draw_court_overlay
 from backend.schemas.rules_config import RuleProfile
 from backend.schemas.telemetry import (
+    BallisticSegment3D,
     BallObservation2D,
     CameraCalibration,
     RallyTelemetry,
@@ -52,6 +53,41 @@ BALL_COLOR: Color = (0, 255, 255)
 FLASH_COLOR: Color = (0, 215, 255)
 
 
+def smooth_ball_for_display(
+    observations: Sequence[BallObservation2D],
+    segments: Sequence[BallisticSegment3D] = (),
+    calibs: Mapping[int, CameraCalibration] | None = None,
+    contact_frames: Iterable[int] = (),
+    *,
+    max_gap_frames: int = 4,
+    max_gap_dist_px: float = 140.0,
+) -> dict[int, tuple[float, float]]:
+    """Conservative display-only 2D ball smoother: linear bridge for <=4-frame, <=140px gaps."""
+    del segments, calibs  # never extrapolate or back-project noisy 3D arcs onto the HUD
+    raw: dict[int, tuple[float, float]] = {o.frame_idx: o.pixel_xy for o in observations}
+    if not raw:
+        return {}
+    filled = dict(raw)
+    contacts = set(contact_frames)
+
+    obs_frames = sorted(raw.keys())
+    for idx in range(len(obs_frames) - 1):
+        fa, fb = obs_frames[idx], obs_frames[idx + 1]
+        gap = fb - fa
+        if not (2 <= gap <= max_gap_frames):
+            continue
+        if any(fa < cf < fb for cf in contacts):
+            continue
+        pa, pb = raw[fa], raw[fb]
+        dist = ((pb[0] - pa[0]) ** 2 + (pb[1] - pa[1]) ** 2) ** 0.5
+        if dist > max_gap_dist_px:
+            continue
+        for f in range(fa + 1, fb):
+            alpha = (f - fa) / gap
+            filled[f] = (pa[0] + alpha * (pb[0] - pa[0]), pa[1] + alpha * (pb[1] - pa[1]))
+    return filled
+
+
 class HudRenderer:
     """Stateless-per-frame renderer built from one rally's telemetry."""
 
@@ -62,7 +98,8 @@ class HudRenderer:
         observations: Sequence[BallObservation2D] = (),
         *,
         rallies: Sequence[RallyTelemetry] = (),
-        trail_len: int = 15,
+        calibs: Mapping[int, CameraCalibration] | None = None,
+        trail_len: int = 18,
         flash_frames: int = 10,
         strip_chips: int = 8,
     ) -> None:
@@ -75,8 +112,13 @@ class HudRenderer:
         self.trail_len = trail_len
         self.flash_frames = flash_frames
         self.strip_chips = strip_chips
-        self._ball_px = {o.frame_idx: o.pixel_xy for o in observations}
         self._events = sorted(rally.events, key=lambda e: e.frame_idx)
+        contact_fs = [e.frame_idx for e in self._events]
+        self._ball_px = (
+            smooth_ball_for_display(observations, rally.segments, calibs, contact_fs)
+            if calibs is not None
+            else {o.frame_idx: o.pixel_xy for o in observations}
+        )
         first_event_frame = self._events[0].frame_idx if self._events else 0
         self._speed_kmh: dict[int, float] = {}
         for seg in rally.segments:
@@ -129,15 +171,23 @@ class HudRenderer:
     def _draw_ball(self, img: np.ndarray, frame_idx: int, s: float) -> None:
         pts = self.trail(frame_idx)
         n = len(pts)
-        for k in range(1, n):
-            a = k / n
-            cv2.line(img, tuple(int(v) for v in pts[k - 1]), tuple(int(v) for v in pts[k]),
-                     tuple(int(c * a) for c in BALL_COLOR), max(1, round(4 * a * s)), cv2.LINE_AA)
+        if n >= 2:
+            overlay = img.copy()
+            for k in range(1, n):
+                a = (k / n) ** 1.35
+                p0 = (round(pts[k - 1][0]), round(pts[k - 1][1]))
+                p1 = (round(pts[k][0]), round(pts[k][1]))
+                if ((p1[0] - p0[0]) ** 2 + (p1[1] - p0[1]) ** 2) ** 0.5 > 110.0:
+                    continue
+                col = (int(30 * a), int(185 + 70 * a), 255)
+                cv2.line(overlay, p0, p1, col, max(2, round(6.0 * a * s)), cv2.LINE_AA)
+            cv2.addWeighted(overlay, 0.78, img, 0.22, 0, dst=img)
         cur = self._ball_px.get(frame_idx)
         if cur is not None:
-            c = (int(cur[0]), int(cur[1]))
-            cv2.circle(img, c, round(9 * s), BALL_COLOR, -1, cv2.LINE_AA)
-            cv2.circle(img, c, round(11 * s), (0, 0, 0), 2, cv2.LINE_AA)
+            c = (round(cur[0]), round(cur[1]))
+            cv2.circle(img, c, round(13 * s), (0, 215, 255), max(1, round(2 * s)), cv2.LINE_AA)
+            cv2.circle(img, c, round(8 * s), BALL_COLOR, -1, cv2.LINE_AA)
+            cv2.circle(img, c, round(10 * s), (0, 0, 0), 2, cv2.LINE_AA)
             spd = self.speed_kmh(frame_idx)
             txt = f"{spd:.0f} km/h" if spd is not None else "-- km/h"
             cv2.putText(img, txt, (c[0] + round(14 * s), c[1] - round(14 * s)),

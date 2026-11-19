@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 
-import cv2
 import numpy as np
 import pytest
 import supervision as sv
+from synthetic_cam import Cam
 
 from backend.brain.contact_detector import ContactDetector, reconstruct_anchored_rally
 from backend.perception.ball_tracker import (
@@ -32,7 +31,6 @@ from backend.schemas.rules_config import RuleSetName, get_rule_profile
 from backend.schemas.telemetry import (
     BallObservation2D,
     BoundingBox,
-    CameraCalibration,
     ContactEvent,
     Keypoint2D,
     PlayerPose,
@@ -49,56 +47,6 @@ FPS = 30.0
 
 
 # =========================================================================== synthetic camera
-@dataclass(frozen=True)
-class Cam:
-    center: tuple[float, float, float]
-    look_at: tuple[float, float, float]
-    f: float
-    size: tuple[int, int] = (1920, 1080)
-
-    @property
-    def K(self) -> np.ndarray:
-        return np.array([[self.f, 0, self.size[0] / 2], [0, self.f, self.size[1] / 2], [0, 0, 1.0]])
-
-    @property
-    def R(self) -> np.ndarray:
-        c, tgt = np.asarray(self.center), np.asarray(self.look_at)
-        z = (tgt - c) / np.linalg.norm(tgt - c)
-        x = np.cross(z, [0.0, 0.0, 1.0])
-        x /= np.linalg.norm(x)
-        return np.vstack([x, np.cross(z, x), z])
-
-    @property
-    def P(self) -> np.ndarray:
-        return self.K @ np.hstack([self.R, (-self.R @ np.asarray(self.center)).reshape(3, 1)])
-
-    def project(self, xyz: np.ndarray) -> np.ndarray:
-        xyz = np.atleast_2d(xyz)
-        h = np.hstack([xyz, np.ones((len(xyz), 1))]) @ self.P.T
-        return h[:, :2] / h[:, 2:3]
-
-    def calib(self) -> CameraCalibration:
-        H = self.P[:, [0, 1, 3]]
-        H = H / H[2, 2]
-        rvec, _ = cv2.Rodrigues(self.R)
-        t = -self.R @ np.asarray(self.center)
-        return CameraCalibration(
-            image_size=self.size,
-            K=self.K.tolist(),
-            rvec=tuple(rvec.ravel()),
-            tvec=tuple(t),
-            R=self.R.tolist(),
-            P=self.P.tolist(),
-            H_court_to_image=H.tolist(),
-            H_image_to_court=np.linalg.inv(H).tolist(),
-            focal_estimated=False,
-            reprojection_rms_px=0.0,
-            reprojection_max_px=0.0,
-            n_points=0,
-            camera_center_m=self.center,
-        )
-
-
 ENDLINE = Cam((4.5, 27.0, 7.0), (4.5, 9.0, 0.5), 1400.0)
 SIDELINE = Cam((-12.0, 9.0, 6.0), (4.5, 9.0, 0.5), 1200.0)
 

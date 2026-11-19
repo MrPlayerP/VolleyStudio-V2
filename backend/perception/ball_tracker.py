@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -13,7 +14,9 @@ import onnxruntime as ort
 
 from backend.schemas.telemetry import BallObservation2D, TrackedPerson, VideoFrame
 
-VBALL_WEIGHTS = Path("weights/VballNetFastV1.onnx")
+VBALL_FAST_WEIGHTS = Path("weights/VballNetFastV1.onnx")
+VBALL_V4C_WEIGHTS = Path("weights/VballNetV4c_seq9_grayscale_20260908_213829.onnx")
+VBALL_WEIGHTS = VBALL_FAST_WEIGHTS  # legacy alias: the streaming BallTracker defaults to the fast model
 RFDETR_WEIGHTS = {"small": Path("weights/rf_detr_small.pth"), "large": Path("weights/rf_detr_large.pth")}
 SPORTS_BALL_CLS = 37
 WINDOW = 9
@@ -25,16 +28,53 @@ BallCandidate = tuple[float, float, float]
 BallDetector = Callable[[np.ndarray], Sequence[BallCandidate]]
 
 
+@dataclass(frozen=True)
+class BallModelSpec:
+    """How to run one VballNet variant. ``stride`` = frames consumed per output clip."""
+
+    name: str
+    weights: Path
+    input_name: str
+    providers: tuple[str, ...]
+    threshold: float
+    stride: int  # 9 -> non-overlapping 9-frame clips; 1 -> sliding window, one frame per step
+    out_channel: int | None  # None -> channels 0..8 are the 9 per-frame heatmaps
+    # V4c reproduces its benchmark (99.0% on golden) only with a bilinear resize; with INTER_AREA it
+    # drops to 96.9%. FastV1 was benchmarked with INTER_AREA.
+    interpolation: int = cv2.INTER_AREA
+
+
+BALL_MODELS: dict[str, BallModelSpec] = {
+    # Offline default: 9 frames in, channels 0..8 = the 9 per-frame sigmoid heatmaps.
+    # CPU is faster than CoreML for this graph (2.7 vs 4.1 ms/frame) and avoids partition warnings.
+    "v4c": BallModelSpec(
+        "v4c",
+        VBALL_V4C_WEIGHTS,
+        "clip",
+        ("CPUExecutionProvider",),
+        0.30,
+        WINDOW,
+        None,
+        interpolation=cv2.INTER_LINEAR,
+    ),
+    # Live / fallback: sliding 9-frame window, output channel 2 = current frame.
+    "fast": BallModelSpec(
+        "fast", VBALL_FAST_WEIGHTS, "input", tuple(ONNX_PROVIDERS), 0.26, 1, 2
+    ),
+}
+DEFAULT_OFFLINE_BALL_MODEL = "v4c"
+
+
 def torch_device() -> str:
     import torch
 
     return "mps" if torch.backends.mps.is_available() else "cpu"
 
 
-def preprocess_gray(bgr: np.ndarray) -> np.ndarray:
+def preprocess_gray(bgr: np.ndarray, interpolation: int = cv2.INTER_AREA) -> np.ndarray:
     """BGR uint8 -> (288, 512) float32 grayscale in [0, 1]."""
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    gray = cv2.resize(gray, (IN_W, IN_H), interpolation=cv2.INTER_AREA)
+    gray = cv2.resize(gray, (IN_W, IN_H), interpolation=interpolation)
     return gray.astype(np.float32) / 255.0
 
 
@@ -73,6 +113,90 @@ def extract_peaks(
         nx0, nx1 = max(px - nms_radius, 0), min(px + nms_radius + 1, w)
         hm[ny0:ny1, nx0:nx1] = 0.0
     return peaks
+
+
+def load_ball_session(spec: BallModelSpec) -> ort.InferenceSession:
+    return ort.InferenceSession(str(spec.weights), providers=list(spec.providers))
+
+
+def _scale_peaks(
+    peaks: Sequence[tuple[float, float, float]], size_wh: tuple[int, int]
+) -> list[BallCandidate]:
+    w, h = size_wh
+    return [(x * w / IN_W, y * h / IN_H, min(c, 1.0)) for x, y, c in peaks]
+
+
+def detect_ball_candidates(
+    frames: Iterable[tuple[int, np.ndarray]],
+    spec: BallModelSpec,
+    *,
+    session: ort.InferenceSession | None = None,
+    top_k: int = 5,
+    batch_clips: int = 8,
+    threshold: float | None = None,
+) -> dict[int, list[BallCandidate]]:
+    """Per-frame ball heatmap peaks in original-image pixels for a whole video.
+
+    ``frames`` yields ``(frame_idx, bgr)``. For stride-9 models (VballNetV4c) frames are grouped into
+    non-overlapping 9-frame clips (the tail clip is padded by repeating its last frame; padded outputs
+    are discarded) and run ``batch_clips`` clips per ``session.run``. Stride-1 models (VballNetFastV1)
+    use a sliding window and read ``spec.out_channel``.
+    """
+    sess = session or load_ball_session(spec)
+    thr = spec.threshold if threshold is None else threshold
+    in_name = spec.input_name
+    out: dict[int, list[BallCandidate]] = {}
+    size_wh: tuple[int, int] | None = None
+
+    if spec.stride == 1:
+        window: deque[np.ndarray] = deque(maxlen=WINDOW)
+        for idx, bgr in frames:
+            h, w = bgr.shape[:2]
+            size_wh = (w, h)
+            window.append(preprocess_gray(bgr, spec.interpolation))
+            stack = list(window)
+            stack = [stack[0]] * (WINDOW - len(stack)) + stack
+            tensor = np.stack(stack, axis=0)[None].astype(np.float32)
+            hm = sess.run(None, {in_name: tensor})[0][0, spec.out_channel]
+            out[idx] = _scale_peaks(extract_peaks(hm, threshold=thr, top_k=top_k), size_wh)
+        return out
+
+    clips: list[tuple[list[int], np.ndarray]] = []  # (real frame idxs, (9, H, W) tensor)
+    cur_idx: list[int] = []
+    cur_img: list[np.ndarray] = []
+
+    def flush_batch(batch: list[tuple[list[int], np.ndarray]]) -> None:
+        if not batch or size_wh is None:
+            return
+        tensor = np.stack([c[1] for c in batch], axis=0).astype(np.float32)
+        heat = sess.run(None, {in_name: tensor})[0]  # (B, 18, H, W)
+        for b, (idxs, _) in enumerate(batch):
+            for j, fidx in enumerate(idxs):
+                out[fidx] = _scale_peaks(
+                    extract_peaks(heat[b, j], threshold=thr, top_k=top_k), size_wh
+                )
+
+    def close_clip() -> None:
+        if not cur_idx:
+            return
+        imgs = cur_img + [cur_img[-1]] * (spec.stride - len(cur_img))
+        clips.append((list(cur_idx), np.stack(imgs, axis=0)))
+        cur_idx.clear()
+        cur_img.clear()
+
+    for idx, bgr in frames:
+        h, w = bgr.shape[:2]
+        size_wh = (w, h)
+        cur_idx.append(idx)
+        cur_img.append(preprocess_gray(bgr, spec.interpolation))
+        if len(cur_idx) == spec.stride:
+            close_clip()
+            if len(clips) >= batch_clips:
+                flush_batch(clips)
+                clips.clear()
+    close_clip()
+    flush_batch(clips)
+    return out
 
 
 class RFDetrBallDetector:

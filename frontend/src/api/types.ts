@@ -1,6 +1,7 @@
 // Mirrors backend/schemas/telemetry.py and backend/schemas/api.py (only the fields the UI reads).
 
 export type Side = 'side_a' | 'side_b'
+export type PersonRole = 'player' | 'referee' | 'bench' | 'unknown'
 export type SkillCode = 'S' | 'R' | 'E' | 'A' | 'B' | 'D' | 'F'
 export type Evaluation = '#' | '+' | '!' | '-' | '/' | '='
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed'
@@ -132,6 +133,7 @@ export interface PlayerPosition {
   court_side: Side
   jersey_number: number | null
   is_on_court: boolean
+  role?: PersonRole
 }
 export interface PlayerFrame {
   frame_idx: number
@@ -177,6 +179,9 @@ export interface AnalyzeRequest {
   metadata: MatchMetadata
   reuse_perception_cache: boolean
   rally_gap_frames?: number | null
+  ball_model?: 'fast' | 'v4c'
+  person_model?: 'small' | 'large'
+  contact_engine?: 'legacy' | 'unified'
 }
 
 export type JobMessage =

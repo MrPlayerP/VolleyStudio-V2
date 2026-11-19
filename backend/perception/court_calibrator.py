@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
+from pydantic import BaseModel, Field
 from scipy.optimize import least_squares
 
 from backend.schemas.rules_config import RuleProfile, RuleSetName, get_rule_profile
@@ -191,6 +192,109 @@ def _build_calibration(
 
 
 # --------------------------------------------------------------------------- calibration
+# --------------------------------------------------------------------------- court-anchored ROI
+class BallROIConfig(BaseModel):
+    """Metric play volume (meters) a live ball can occupy; independent of image size / camera."""
+
+    x_min_m: float = -2.5
+    x_max_m: float = 11.5
+    y_min_m: float = -6.0
+    y_max_m: float = 24.0
+    z_max_m: float = Field(default=8.5, gt=0.0)
+    min_camera_dist_m: float = Field(
+        default=6.0, ge=0.0, description="Rays are only 'inside' beyond this distance from the lens."
+    )
+    net_band_below_m: float = Field(default=0.25, ge=0.0, description="Tape strip below net top.")
+    net_band_above_m: float = Field(default=0.15, ge=0.0, description="Tape strip above net top.")
+
+
+class CourtROI:
+    """Pixel tests derived from a calibration: play-volume rays, net-tape strip, metric scale.
+
+    ``contains`` is a *sanity bound*: a pixel is inside when its viewing ray crosses the metric play
+    volume ``[x_min, x_max] x [y_min, y_max] x [0, z_max]`` at least ``min_camera_dist_m`` from the lens.
+    It does NOT reject crowd/banner pixels in general: a high ball near the camera legitimately projects
+    over the same pixels as the crowd, so no calibration-only region can separate them (measured: it
+    rejects 0 of ~8000 raw VballNet peaks on the two reference clips). Rejecting such false peaks is the
+    job of trajectory tracking (``backend.brain.ballistic_tracker``), not of image-space masks.
+
+    The useful outputs are ``px_per_m`` (turn metric gates into pixels at any resolution / camera) and
+    ``in_net_band`` (tape strip derived from the rule profile's net height).
+    """
+
+    def __init__(
+        self,
+        calib: CameraCalibration,
+        rule_profile: RuleProfile,
+        cfg: BallROIConfig | None = None,
+    ) -> None:
+        self.calib = calib
+        self.cfg = cfg or BallROIConfig()
+        c = self.cfg
+        P = calib.P_array()
+        self._origin = np.asarray(calib.camera_center_m, dtype=np.float64)
+        self._ray_map = np.asarray(calib.R, dtype=np.float64).T @ np.linalg.inv(calib.K_array())
+        self._lo = np.array([c.x_min_m, c.y_min_m, 0.0])
+        self._hi = np.array([c.x_max_m, c.y_max_m, c.z_max_m])
+        net_z = rule_profile.net_height_m
+        z0, z1 = net_z - c.net_band_below_m, net_z + c.net_band_above_m
+        x1 = rule_profile.court_width_m + 0.5
+        band = np.array(
+            [(-0.5, NET_Y_M, z0), (x1, NET_Y_M, z0), (x1, NET_Y_M, z1), (-0.5, NET_Y_M, z1)],
+            dtype=np.float64,
+        )
+        homo = np.hstack([band, np.ones((4, 1))]) @ P.T
+        self.net_poly: np.ndarray | None = (
+            (homo[:, :2] / homo[:, 2:3]).astype(np.float32) if np.all(homo[:, 2] > 1e-3) else None
+        )
+        self._center_scale = self._scale_at_court_xy(P, (rule_profile.court_width_m / 2.0, NET_Y_M))
+
+    @staticmethod
+    def _scale_at_court_xy(P: np.ndarray, xy: tuple[float, float]) -> float:
+        """Mean px/m of a 1 m step along X and along Z at floor point ``xy``."""
+        base = np.array([[xy[0], xy[1], 0.0]])
+        steps = np.array([[xy[0] + 1.0, xy[1], 0.0], [xy[0], xy[1], 1.0]])
+        pts = _project(P, np.vstack([base, steps]))
+        return float(np.mean(np.linalg.norm(pts[1:] - pts[0], axis=1)))
+
+    def ray(self, px: tuple[float, float]) -> tuple[np.ndarray, np.ndarray]:
+        """(origin, unit direction) of the viewing ray through pixel ``px`` in court coordinates."""
+        d = self._ray_map @ np.array([float(px[0]), float(px[1]), 1.0])
+        return self._origin, d / max(float(np.linalg.norm(d)), 1e-12)
+
+    def contains(self, px: tuple[float, float]) -> bool:
+        o, d = self.ray(px)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t1, t2 = (self._lo - o) / d, (self._hi - o) / d
+        t_near = float(np.nanmax(np.where(np.isfinite(t1), np.minimum(t1, t2), -np.inf)))
+        t_far = float(np.nanmin(np.where(np.isfinite(t1), np.maximum(t1, t2), np.inf)))
+        for k in range(3):  # axis-parallel ray: inside the slab or never inside
+            if abs(d[k]) < 1e-12 and not (self._lo[k] <= o[k] <= self._hi[k]):
+                return False
+        return max(t_near, self.cfg.min_camera_dist_m) <= t_far
+
+    def in_net_band(self, px: tuple[float, float]) -> bool:
+        if self.net_poly is None:
+            return False
+        return cv2.pointPolygonTest(self.net_poly, (float(px[0]), float(px[1])), False) >= 0
+
+    def px_per_m(self, px: tuple[float, float] | None = None) -> float:
+        """Local image scale (px per meter). ``px`` is mapped to its floor point (clamped to the ROI)."""
+        if px is None:
+            return self._center_scale
+        try:
+            fx, fy = image_to_court(self.calib, [px])[0]
+        except cv2.error:
+            return self._center_scale
+        if not (np.isfinite(fx) and np.isfinite(fy)):
+            return self._center_scale
+        c = self.cfg
+        fx = float(np.clip(fx, c.x_min_m, c.x_max_m))
+        fy = float(np.clip(fy, c.y_min_m, c.y_max_m))
+        scale = self._scale_at_court_xy(self.calib.P_array(), (fx, fy))
+        return scale if np.isfinite(scale) and scale > 1e-6 else self._center_scale
+
+
 def calibrate(
     profile: CourtViewProfile,
     rule_profile: RuleProfile | RuleSetName | str | None = None,

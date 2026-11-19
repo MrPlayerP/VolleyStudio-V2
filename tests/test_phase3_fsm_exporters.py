@@ -564,3 +564,138 @@ def test_stabilize_person_tracks_prevents_front_row_side_flips() -> None:
     assert stabilized[6][0].court_side == "side_b" and stabilized[6][0].court_xy_m[1] >= 9.25  # type: ignore[index]
     assert stabilized[6][1].court_side == "side_a" and stabilized[6][1].court_xy_m[1] <= 8.75  # type: ignore[index]
 
+
+def test_stitch_and_smooth_person_tracks_relinks_crossing_and_classifies_roles() -> None:
+    from backend.perception.person_tracker import (
+        stabilize_person_tracks,
+        stitch_and_smooth_person_tracks,
+    )
+
+    frames: dict[int, list[TrackedPerson]] = {}
+    for f in range(20):
+        plist: list[TrackedPerson] = [
+            TrackedPerson(
+                track_id=99,
+                bbox_xyxy=(20.0, 250.0, 80.0, 520.0),
+                confidence=0.9,
+                court_xy_m=(-1.4, 9.1),
+                court_side="side_b",
+                is_on_court=True,
+            ),
+            TrackedPerson(
+                track_id=55,
+                bbox_xyxy=(40.0, 620.0, 180.0, 960.0),
+                confidence=0.9,
+                court_xy_m=(8.5, 16.5),
+                court_side="side_b",
+                is_on_court=True,
+            ),
+        ]
+        if f <= 7:
+            plist.append(
+                TrackedPerson(
+                    track_id=10,
+                    bbox_xyxy=(800.0 + f * 4, 400.0, 860.0 + f * 4, 600.0),
+                    confidence=0.9,
+                    court_xy_m=(4.0 + f * 0.05, 13.0),
+                    court_side="side_b",
+                    is_on_court=True,
+                    jersey_number=7,
+                    torso_lab=(130.0, 165.0, 145.0),
+                )
+            )
+        elif f >= 11:
+            plist.append(
+                TrackedPerson(
+                    track_id=42,
+                    bbox_xyxy=(800.0 + f * 4, 400.0, 860.0 + f * 4, 600.0),
+                    confidence=0.9,
+                    court_xy_m=(4.0 + f * 0.05, 13.0),
+                    court_side="side_b",
+                    is_on_court=True,
+                    torso_lab=(131.0, 164.0, 146.0),
+                )
+            )
+        frames[f] = plist
+
+    stab = stabilize_person_tracks(frames, multi_rally=True)
+    ref = next(p for p in stab[0] if p.track_id == 99)
+    corner = next(p for p in stab[0] if p.track_id == 55)
+    assert not ref.is_on_court and ref.role == "referee"
+    assert corner.is_on_court and corner.role == "player"
+
+    stitched, remap = stitch_and_smooth_person_tracks(stab, fps=30.0, stitch=True, bridge_gap_frames=5)
+    assert remap.get(42) == 10
+    assert any(p.track_id == 10 for p in stitched[9])
+    p15 = next(p for p in stitched[15] if p.track_id == 10)
+    assert p15.jersey_number == 7
+
+
+def test_inferred_block_coverage_resets_touch_count_after_net_attack() -> None:
+    c = [
+        contact(0, "side_b", (4.5, 19.0), tid=2),
+        contact(30, "side_a", (4.5, 4.0), tid=1),
+        contact(60, "side_a", (4.5, 7.5), tid=1),
+        contact(90, "side_a", (2.0, 8.0), z=2.8, tid=1),
+        contact(132, "side_a", (2.5, 7.2), z=1.5, tid=1),
+        contact(165, "side_a", (4.0, 8.0), z=2.0, tid=1),
+    ]
+    s = [
+        arc(1, (4.5, 19.0, 2.5), speed=70, crosses=True, land=(4.5, 4.0)),
+        arc(31, (4.5, 4.0, 1.0), speed=30, vz=5.0),
+        arc(61, (4.5, 7.5, 2.2), speed=25, vz=4.0),
+        arc(91, (2.0, 8.0, 2.8), speed=75, vz=-1.0),
+        arc(133, (2.5, 7.2, 1.5), speed=28, vz=5.0),
+        arc(166, (4.0, 8.0, 2.0), speed=25, vz=4.0),
+    ]
+    fsm = run(c, s)
+    assert skills(fsm) == ["S", "R", "E", "A", "D", "E"]
+    assert fsm.committed[4].note == "block_coverage"
+
+
+def test_missed_reception_late_setter_zone_contact_is_set() -> None:
+    c = [
+        contact(0, "side_a", (4.5, -1.0), tid=1),
+        contact(62, "side_b", (4.5, 10.2), z=2.1, tid=2),
+        contact(95, "side_b", (7.5, 9.6), z=2.9, tid=2),
+    ]
+    s = [
+        arc(1, (4.5, -1.0, 2.5), speed=70, crosses=True),
+        arc(63, (4.5, 10.2, 2.1), speed=25, vz=4.5),
+        arc(96, (7.5, 9.6, 2.9), speed=85, vz=-1.0, crosses=True, land=(4.5, 4.0)),
+    ]
+    fsm = run(c, s)
+    assert skills(fsm) == ["S", "E", "A"]
+    assert fsm.committed[1].note == "missed_reception"
+
+
+def test_smooth_ball_for_display_fills_short_linear_gap_only() -> None:
+    from backend.exporters.hud_renderer import smooth_ball_for_display
+
+    obs = [
+        BallObservation2D(frame_idx=0, timestamp_s=0 / FPS, pixel_xy=(100.0, 400.0)),
+        BallObservation2D(frame_idx=4, timestamp_s=4 / FPS, pixel_xy=(180.0, 360.0)),
+        BallObservation2D(frame_idx=10, timestamp_s=10 / FPS, pixel_xy=(220.0, 340.0)),
+        BallObservation2D(frame_idx=12, timestamp_s=12 / FPS, pixel_xy=(500.0, 340.0)),
+    ]
+    smoothed = smooth_ball_for_display(obs)
+    assert all(f in smoothed for f in range(5))
+    assert smoothed[2][0] == pytest.approx(140.0, abs=0.1)
+    assert smoothed[2][1] == pytest.approx(380.0, abs=0.1)
+    assert 7 not in smoothed
+    assert 11 not in smoothed
+
+
+def test_post_gap_dig_reversal_detected_in_multi_rally() -> None:
+    from backend.brain.contact_detector import ContactDetector
+
+    cd = ContactDetector()
+    obs = [
+        BallObservation2D(frame_idx=100, timestamp_s=100 / FPS, pixel_xy=(700.0, 310.0), source="vballnet"),
+        BallObservation2D(frame_idx=115, timestamp_s=115 / FPS, pixel_xy=(1160.0, 495.0), source="vballnet"),
+        BallObservation2D(frame_idx=119, timestamp_s=119 / FPS, pixel_xy=(950.0, 365.0), source="vballnet"),
+    ]
+    assert cd._raw_spikes(obs, allow_post_gap_dig=False) == []
+    spikes = cd._raw_spikes(obs, allow_post_gap_dig=True)
+    assert len(spikes) == 1 and spikes[0][0] == 1
+

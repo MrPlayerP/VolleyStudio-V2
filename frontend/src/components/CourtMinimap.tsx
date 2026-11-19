@@ -95,8 +95,10 @@ export function CourtMinimap({ fps, teams, players, segments, focusSeg, events, 
           )
         })}
 
-        {/* players at the current video frame */}
-        {players?.players.filter((p) => p.is_on_court).map((p) => {
+        {/* players at the current video frame (active on-court players only, excluding bench/referee) */}
+        {players?.players
+          .filter((p) => p.is_on_court && (!p.role || p.role === 'player'))
+          .map((p) => {
           const cx = px(clampX(p.x_m))
           const cy = py(clampY(p.y_m))
           return (

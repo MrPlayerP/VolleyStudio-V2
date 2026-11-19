@@ -51,13 +51,23 @@ class ContactDetector:
         self.nominal_height_m = nominal_height_m
 
     # ---- stage 1: kinematic candidates
-    def _raw_spikes(self, sorted_obs: Sequence[BallObservation2D]) -> list[tuple[int, float]]:
+    def _raw_spikes(
+        self, sorted_obs: Sequence[BallObservation2D], *, allow_post_gap_dig: bool = False
+    ) -> list[tuple[int, float]]:
         real_idxs = [idx for idx, o in enumerate(sorted_obs) if o.source != "interpolated"]
         spikes: list[tuple[int, float]] = []
         for r in range(1, len(real_idxs) - 1):
             ia, ib, ic = real_idxs[r - 1], real_idxs[r], real_idxs[r + 1]
             a, b, c = sorted_obs[ia], sorted_obs[ib], sorted_obs[ic]
-            if b.frame_idx - a.frame_idx > self.max_gap_frames or c.frame_idx - b.frame_idx > self.max_gap_frames:
+            gap1, gap2 = b.frame_idx - a.frame_idx, c.frame_idx - b.frame_idx
+            post_gap_dig = (
+                allow_post_gap_dig
+                and self.max_gap_frames < gap1 <= 20
+                and gap2 <= self.max_gap_frames
+                and (b.pixel_xy[1] - a.pixel_xy[1]) >= 60.0
+                and (c.pixel_xy[1] - b.pixel_xy[1]) <= -40.0
+            )
+            if not post_gap_dig and (gap1 > self.max_gap_frames or gap2 > self.max_gap_frames):
                 continue
             dt1, dt2 = b.timestamp_s - a.timestamp_s, c.timestamp_s - b.timestamp_s
             if dt1 <= 0 or dt2 <= 0:
@@ -70,8 +80,8 @@ class ContactDetector:
             if n1 >= self.min_speed_for_angle_px_s and n2 >= self.min_speed_for_angle_px_s:
                 cos_t = float(np.clip(np.dot(v1, v2) / (n1 * n2), -1.0, 1.0))
                 angle_deg = float(math.degrees(math.acos(cos_t)))
-            if accel >= self.min_accel_px_s2 or angle_deg >= self.min_angle_deg:
-                spikes.append((ib, accel))
+            if post_gap_dig or accel >= self.min_accel_px_s2 or angle_deg >= self.min_angle_deg:
+                spikes.append((ib, max(accel, self.min_accel_px_s2) if post_gap_dig else accel))
         return spikes
 
     def candidates(self, observations: Sequence[BallObservation2D]) -> list[tuple[int, float]]:
@@ -219,7 +229,9 @@ class ContactDetector:
         multi_rally = len(obs) >= 400
         events: list[ContactEvent] = []
         rally_start_idx: int = 0
-        raw_spikes = self._raw_spikes(obs) if multi_rally else self.candidates(obs)
+        raw_spikes = (
+            self._raw_spikes(obs, allow_post_gap_dig=True) if multi_rally else self.candidates(obs)
+        )
 
         for i, accel in sorted(raw_spikes):
             o = obs[i]
@@ -253,6 +265,7 @@ class ContactDetector:
                     continue
 
             exclude_side: str | None = None
+            block_rebound_window = False
             if multi_rally and not is_rally_start:
                 rally_evs = events[rally_start_idx:]
                 if len(rally_evs) == 1 and f - rally_evs[0].frame_idx <= 75:
@@ -265,39 +278,65 @@ class ContactDetector:
                     and f - rally_evs[-1].frame_idx >= 25
                 ):
                     exclude_side = rally_evs[-1].court_side
+                    last_anchor = rally_evs[-1].anchor_xyz_m
+                    if last_anchor is None or abs(last_anchor[1] - 9.0) <= 2.5:
+                        block_rebound_window = True
 
-            best_match: tuple[float, float, str, PlayerPose, TrackedPerson, float] | None = None
-            offsets = (0, -1, 1, -2, 2) if enforce_geometry else (0, -1, 1)
-            for offset in offsets:
-                m = self._match_frame(
-                    o.pixel_xy,
-                    f + offset,
-                    persons_by_frame,
-                    poses_by_frame,
-                    is_first_event=is_rally_start,
-                    dy_after=dy_after,
-                    enforce_geometry=enforce_geometry,
-                    multi_rally=multi_rally,
-                    exclude_side=exclude_side,
-                )
-                if m is not None:
-                    proximity, part, pose, person, ly = m
-                    h_px = max(pose.bbox.y2 - pose.bbox.y1, 1.0)
-                    limb = self._best_limb(o.pixel_xy, pose)
-                    ratio = (limb[0] / h_px) if limb is not None else (1.0 - proximity)
-                    if best_match is None or ratio < best_match[0]:
-                        best_match = (ratio, proximity, part, pose, person, ly)
-                    if not enforce_geometry and offset == 0:
-                        break
+            def _best_across_offsets(
+                excl: str | None,
+                *,
+                px: tuple[float, float] = o.pixel_xy,
+                frame_i: int = f,
+                first_ev: bool = is_rally_start,
+                dy_a: float = dy_after,
+            ) -> tuple[float, float, str, PlayerPose, TrackedPerson, float] | None:
+                bm: tuple[float, float, str, PlayerPose, TrackedPerson, float] | None = None
+                offs = (0, -1, 1, -2, 2) if enforce_geometry else (0, -1, 1)
+                for offset in offs:
+                    m = self._match_frame(
+                        px,
+                        frame_i + offset,
+                        persons_by_frame,
+                        poses_by_frame,
+                        is_first_event=first_ev,
+                        dy_after=dy_a,
+                        enforce_geometry=enforce_geometry,
+                        multi_rally=multi_rally,
+                        exclude_side=excl,
+                    )
+                    if m is not None:
+                        proximity, part, pose, person, ly = m
+                        h_px = max(pose.bbox.y2 - pose.bbox.y1, 1.0)
+                        limb = self._best_limb(px, pose)
+                        ratio = (limb[0] / h_px) if limb is not None else (1.0 - proximity)
+                        if bm is None or ratio < bm[0]:
+                            bm = (ratio, proximity, part, pose, person, ly)
+                        if not enforce_geometry and offset == 0:
+                            break
+                return bm
+
+            best_match = _best_across_offsets(exclude_side)
+            if block_rebound_window and exclude_side is not None:
+                unexcluded = _best_across_offsets(None)
+                if (
+                    unexcluded is not None
+                    and unexcluded[4].court_side == exclude_side
+                    and unexcluded[0] <= 0.25
+                    and (best_match is None or best_match[0] >= 0.45)
+                ):
+                    best_match = unexcluded
             if best_match is None:
                 continue  # kinematic spike without a nearby on-court player (floor bounce, net)
             _, proximity, part, pose, person, ly = best_match
+            if multi_rally and not is_rally_start and part == "elbow" and proximity < 0.12:
+                continue  # weak fly-by silhouette overlap
             anchor = None
             side = None
             attributed_tid: int | None = pose.track_id
             if person.court_xy_m is not None:
                 cx, cy = person.court_xy_m
                 h_px = max(pose.bbox.y2 - pose.bbox.y1, 1.0)
+                z_m = self._contact_height_m(pose, ly)
                 if (
                     enforce_geometry
                     and is_rally_start
@@ -308,12 +347,27 @@ class ContactDetector:
                     if cy > 2.5 and by < pose.bbox.y1 - 0.5 * h_px:
                         attributed_tid = None
                     cy = min(cy, 2.5)
-                anchor = (
-                    cx,
-                    cy,
-                    self._contact_height_m(pose, ly),
-                )
                 side = person.court_side or court_side_from_y(cy)
+                # Occluded far-side net attack fallback: high arc launched from side_a,
+                # sharp downward reversal at the net while only a side_b blocker is visible.
+                if (
+                    multi_rally
+                    and not is_rally_start
+                    and events
+                    and events[-1].court_side == "side_a"
+                    and side == "side_b"
+                    and abs(cy - 9.0) <= 0.8
+                    and 25 <= f - events[-1].frame_idx <= 55
+                    and dy_after >= 40.0
+                ):
+                    arc_obs = [ro for ro in real_obs if events[-1].frame_idx < ro.frame_idx < f]
+                    min_arc_y = min((ro.pixel_xy[1] for ro in arc_obs), default=999.0)
+                    if min_arc_y <= 165.0:
+                        side = "side_a"
+                        attributed_tid = None
+                        cy = 8.2
+                        z_m = max(z_m, 2.2)
+                anchor = (cx, cy, z_m)
             conf = 0.5 * proximity + 0.5 * min(accel / (3.0 * self.min_accel_px_s2), 1.0)
             ev = ContactEvent(
                 frame_idx=o.frame_idx,
@@ -346,13 +400,20 @@ class ContactDetector:
                         and rally_evs[-2].frame_idx - rally_evs[-3].frame_idx <= 65
                         and rally_evs[-3].frame_idx - rally_evs[-4].frame_idx <= 65
                     ):
-                        # Drop closely-spaced interior pass-through contact inside a 3-touch possession
-                        if rally_evs[-3].frame_idx - rally_evs[-4].frame_idx <= 16:
-                            del events[-3]
-                        elif rally_evs[-2].frame_idx - rally_evs[-3].frame_idx <= 16:
-                            del events[-2]
-                        else:
-                            del events[-1]
+                        # Keep a genuine block-coverage rebound after a 3rd-touch net attack
+                        prev_anchor = rally_evs[-2].anchor_xyz_m
+                        is_block_cover = (
+                            rally_evs[-1].frame_idx - rally_evs[-2].frame_idx >= 25
+                            and (prev_anchor is None or abs(prev_anchor[1] - 9.0) <= 2.5)
+                        )
+                        if not is_block_cover:
+                            # Drop closely-spaced interior pass-through contact inside a 3-touch possession
+                            if rally_evs[-3].frame_idx - rally_evs[-4].frame_idx <= 16:
+                                del events[-3]
+                            elif rally_evs[-2].frame_idx - rally_evs[-3].frame_idx <= 16:
+                                del events[-2]
+                            else:
+                                del events[-1]
         return events
 
 

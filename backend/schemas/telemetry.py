@@ -259,6 +259,26 @@ class BallObservation2D(BaseModel):
     source: Literal["vballnet", "rfdetr", "fused", "interpolated", "missing"] = "fused"
 
 
+class BallTracklet(BaseModel):
+    """A Kalman-linked run of ball candidates (one physical object, possibly a false peak)."""
+
+    tracklet_id: int
+    start_frame: int = Field(..., ge=0)
+    end_frame: int = Field(..., ge=0)
+    n_points: int = Field(..., ge=1)
+    mean_confidence: float = Field(..., ge=0.0, le=1.0)
+    score: float
+
+
+class BallChain(BaseModel):
+    """Consecutive linked tracklets: one continuous stretch of ball-in-play (breaks = ball out of play)."""
+
+    chain_id: int
+    start_frame: int = Field(..., ge=0)
+    end_frame: int = Field(..., ge=0)
+    tracklet_ids: list[int]
+
+
 class NetCrossing3D(BaseModel):
     timestamp_s: float
     x_m: float
@@ -318,6 +338,7 @@ class TrackedPerson(BaseModel):
     court_xy_m: tuple[float, float] | None = None
     court_side: Literal["side_a", "side_b"] | None = None
     is_on_court: bool = False
+    role: Literal["player", "referee", "bench", "unknown"] = "unknown"
     jersey_number: int | None = None
     jersey_conf: float = Field(default=0.0, ge=0.0, le=1.0)
     torso_lab: tuple[float, float, float] | None = None
@@ -335,6 +356,7 @@ class ContactEvent(BaseModel):
     body_part: Literal["wrist", "elbow", "head", "unknown"] = "unknown"
     confidence: float = Field(..., ge=0.0, le=1.0)
     accel_px_s2: float = Field(..., ge=0.0)
+    kind: Literal["touch", "block"] = "touch"
 
 
 # ---------------------------------------------------------------------------
@@ -416,6 +438,7 @@ class PlayerPosition(BaseModel):
     court_side: Literal["side_a", "side_b"]
     jersey_number: int | None = None
     is_on_court: bool = True
+    role: Literal["player", "referee", "bench", "unknown"] = "unknown"
 
 
 class PlayerFrame(BaseModel):
